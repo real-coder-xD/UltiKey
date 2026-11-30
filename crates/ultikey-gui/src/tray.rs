@@ -36,9 +36,10 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, GetKeyboardLayout, GetKeyboardLayoutList, HKL,
     HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-    MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL, VK_F6, VK_F7, VK_F8,
-    VK_F9, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey,
+    VIRTUAL_KEY, VK_CONTROL, VK_F6, VK_F7, VK_F8, VK_F9, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
@@ -1502,12 +1503,12 @@ fn detect_silent_windows_switch_chord() -> SwitchChord {
     }
 }
 
-/// Build balanced `SendInput` events for the requested Windows language-switch chord with real
-/// hardware scan codes.
+/// Build balanced `SendInput` events for the requested Windows language-switch chord.
+/// `LeftAltShift` and `LeftCtrlShift` use `KEYEVENTF_SCANCODE` (`wVk = 0`) so `win32k` processes
+/// them through the exact hardware scan-code `gfsLangToggle` path (switching silently with ZERO
+/// `Shell_InputSwitchTopLevelWindow` popup); `WinSpace` uses `VK_LWIN` + `VK_SPACE` as fallback.
 fn build_switch_chord_inputs(chord: SwitchChord) -> [INPUT; 4] {
-    let make_key = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
-                    flags: KEYBD_EVENT_FLAGS|
-     -> INPUT {
+    let make_vk = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| -> INPUT {
         let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
         INPUT {
             r#type: INPUT_KEYBOARD,
@@ -1522,24 +1523,39 @@ fn build_switch_chord_inputs(chord: SwitchChord) -> [INPUT; 4] {
             },
         }
     };
+    let make_scan = |vk: VIRTUAL_KEY, extra_flags: KEYBD_EVENT_FLAGS| -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: scan,
+                    dwFlags: KEYEVENTF_SCANCODE | extra_flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    };
     match chord {
         SwitchChord::LeftAltShift => [
-            make_key(VK_LMENU, KEYBD_EVENT_FLAGS(0)),
-            make_key(VK_LSHIFT, KEYBD_EVENT_FLAGS(0)),
-            make_key(VK_LSHIFT, KEYEVENTF_KEYUP),
-            make_key(VK_LMENU, KEYEVENTF_KEYUP),
+            make_scan(VK_LMENU, KEYBD_EVENT_FLAGS(0)),
+            make_scan(VK_LSHIFT, KEYBD_EVENT_FLAGS(0)),
+            make_scan(VK_LSHIFT, KEYEVENTF_KEYUP),
+            make_scan(VK_LMENU, KEYEVENTF_KEYUP),
         ],
         SwitchChord::LeftCtrlShift => [
-            make_key(VK_LCONTROL, KEYBD_EVENT_FLAGS(0)),
-            make_key(VK_LSHIFT, KEYBD_EVENT_FLAGS(0)),
-            make_key(VK_LSHIFT, KEYEVENTF_KEYUP),
-            make_key(VK_LCONTROL, KEYEVENTF_KEYUP),
+            make_scan(VK_LCONTROL, KEYBD_EVENT_FLAGS(0)),
+            make_scan(VK_LSHIFT, KEYBD_EVENT_FLAGS(0)),
+            make_scan(VK_LSHIFT, KEYEVENTF_KEYUP),
+            make_scan(VK_LCONTROL, KEYEVENTF_KEYUP),
         ],
         SwitchChord::WinSpace => [
-            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
-            make_key(VK_SPACE, KEYBD_EVENT_FLAGS(0)),
-            make_key(VK_SPACE, KEYEVENTF_KEYUP),
-            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+            make_vk(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+            make_vk(VK_SPACE, KEYBD_EVENT_FLAGS(0)),
+            make_vk(VK_SPACE, KEYEVENTF_KEYUP),
+            make_vk(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
         ],
     }
 }
@@ -3845,22 +3861,24 @@ mod tests {
         let alt_shift = build_switch_chord_inputs(SwitchChord::LeftAltShift);
         let ctrl_shift = build_switch_chord_inputs(SwitchChord::LeftCtrlShift);
         unsafe {
-            assert_eq!(alt_shift[0].Anonymous.ki.wVk, VK_LMENU);
-            assert_eq!(alt_shift[1].Anonymous.ki.wVk, VK_LSHIFT);
-            assert_eq!(alt_shift[2].Anonymous.ki.wVk, VK_LSHIFT);
+            assert_eq!(alt_shift[0].Anonymous.ki.wVk, VIRTUAL_KEY(0));
+            assert_eq!(alt_shift[0].Anonymous.ki.wScan, 0x38);
+            assert!((alt_shift[0].Anonymous.ki.dwFlags.0 & KEYEVENTF_SCANCODE.0) != 0);
+            assert_eq!(alt_shift[1].Anonymous.ki.wScan, 0x2A);
+            assert!((alt_shift[1].Anonymous.ki.dwFlags.0 & KEYEVENTF_SCANCODE.0) != 0);
+            assert_eq!(alt_shift[2].Anonymous.ki.wScan, 0x2A);
             assert!((alt_shift[2].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
-            assert_eq!(alt_shift[3].Anonymous.ki.wVk, VK_LMENU);
+            assert_eq!(alt_shift[3].Anonymous.ki.wScan, 0x38);
             assert!((alt_shift[3].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
-            assert!(alt_shift[0].Anonymous.ki.wScan != 0);
-            assert!(alt_shift[1].Anonymous.ki.wScan != 0);
 
-            assert_eq!(ctrl_shift[0].Anonymous.ki.wVk, VK_LCONTROL);
-            assert_eq!(ctrl_shift[1].Anonymous.ki.wVk, VK_LSHIFT);
-            assert_eq!(ctrl_shift[2].Anonymous.ki.wVk, VK_LSHIFT);
+            assert_eq!(ctrl_shift[0].Anonymous.ki.wVk, VIRTUAL_KEY(0));
+            assert_eq!(ctrl_shift[0].Anonymous.ki.wScan, 0x1D);
+            assert!((ctrl_shift[0].Anonymous.ki.dwFlags.0 & KEYEVENTF_SCANCODE.0) != 0);
+            assert_eq!(ctrl_shift[1].Anonymous.ki.wScan, 0x2A);
+            assert_eq!(ctrl_shift[2].Anonymous.ki.wScan, 0x2A);
             assert!((ctrl_shift[2].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
-            assert_eq!(ctrl_shift[3].Anonymous.ki.wVk, VK_LCONTROL);
+            assert_eq!(ctrl_shift[3].Anonymous.ki.wScan, 0x1D);
             assert!((ctrl_shift[3].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
-            assert!(ctrl_shift[0].Anonymous.ki.wScan != 0);
         }
     }
 }
