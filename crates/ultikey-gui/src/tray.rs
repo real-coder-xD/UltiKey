@@ -118,6 +118,7 @@ static HOTKEYS_REGISTERED_STATE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_VE_IS_VI: AtomicBool = AtomicBool::new(true);
 static ACTIVE_HKL_IS_VI: AtomicBool = AtomicBool::new(true);
 static LAST_SHOWN_IS_VI: AtomicBool = AtomicBool::new(true);
+#[allow(dead_code)]
 static IGNORE_NEXT_LBUTTONUP: AtomicBool = AtomicBool::new(false);
 /// Last non-tray foreground desktop window (used to restore focus after tray clicks).
 static LAST_DESKTOP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -2310,6 +2311,7 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
 /// Cancels any pre-settle `Win + Space` before keys are sent, hands foreground directly to
 /// Settings BEFORE hiding `focus_hwnd`, and arms verification (`PENDING_SWITCH_RESTORE_FG = false`)
 /// to revert Windows language via `Win + Space` only if click #1 already committed.
+#[allow(dead_code)]
 fn revert_recent_single_click_on_dblclk(st: &ThreadLocalTray, handoff_to_gui: bool) -> bool {
     WIN_SPACE_CANCELLED.store(true, Ordering::SeqCst);
     PENDING_RESTORE_AFTER_ELEVATED_HWND.store(0, Ordering::SeqCst);
@@ -2400,7 +2402,7 @@ fn apply_tray_icon(st: &ThreadLocalTray, is_add: bool) -> bool {
     } else {
         "E · Tắt theo app (VIE)"
     };
-    let tip = format!("UltiKey ({state_tag} · {method_str}) · Click đổi V/E · Đúp mở cài đặt");
+    let tip = format!("UltiKey ({state_tag} · {method_str}) · Click đổi V/E");
 
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -2527,22 +2529,15 @@ unsafe extern "system" fn tray_wndproc(
         WM_TRAY_ICON => {
             let ev = lparam.0 as u32;
             if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP {
-                // Left OR right single click → silent toggle, no flyout/menu.
-                if ev == WM_LBUTTONUP && IGNORE_NEXT_LBUTTONUP.swap(false, Ordering::SeqCst) {
-                    return LRESULT(0);
-                }
+                // Left OR right click -> silent V/E toggle only, no flyout/menu.
                 tray_flyout::hide_flyout();
                 if let Some(st) = snapshot_tray() {
                     toggle_global_ve_from_tray(&st);
                 }
             } else if ev == WM_LBUTTONDBLCLK {
-                IGNORE_NEXT_LBUTTONUP.store(true, Ordering::SeqCst);
+                // Left double-click no longer opens Settings/menu; let the trailing
+                // WM_LBUTTONUP perform the normal V/E toggle on rapid clicks.
                 tray_flyout::hide_flyout();
-                if let Some(st) = snapshot_tray()
-                    && !revert_recent_single_click_on_dblclk(&st, true)
-                {
-                    show_gui_window(&st);
-                }
             }
             LRESULT(0)
         }
