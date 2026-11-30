@@ -3,66 +3,83 @@
 use crate::clipboard;
 use crate::icons::{load_embedded_tray_icon, render_ve_tray_icon};
 use crate::tray_flyout::{self, FlyoutEvent, FlyoutNavTarget};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 use ultikey_core::InputMethod;
+use ultikey_core::app_memory::{
+    default_app_states_path, get_app_state, remove_app_state, set_app_state,
+};
 use ultikey_core::config::AppConfig;
 use ultikey_core::converter::{
     LegacyEncoding, auto_legacy_to_unicode, invert_case, strip_vietnamese_diacritics,
 };
 use ultikey_core::logger::{LogLevel, log_line};
-use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, CloseHandle, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL, HOT_KEY_MODIFIERS, INPUT,
-    INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, SendInput,
-    UnregisterHotKey, VK_CONTROL, VK_F6, VK_F7, VK_F8, VK_F9, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-    VK_SPACE,
+    GetAsyncKeyState, GetDoubleClickTime, GetKeyboardLayout, GetKeyboardLayoutList, HKL,
+    HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL, VK_F6, VK_F7, VK_F8,
+    VK_F9, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD, ITfInputProcessorProfileMgr,
-    ITfInputProcessorProfiles, TF_INPUTPROCESSORPROFILE, TF_IPPMF_ENABLEPROFILE,
-    TF_IPPMF_FORSESSION, TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
+    CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, GUID_TFCAT_TIP_KEYBOARD, ITfDocumentMgr,
+    ITfInputProcessorProfileActivationSink, ITfInputProcessorProfileActivationSink_Impl,
+    ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, ITfSource, ITfThreadMgr,
+    TF_INPUTPROCESSORPROFILE, TF_INVALID_COOKIE, TF_IPPMF_ENABLEPROFILE, TF_IPPMF_FORSESSION,
+    TF_IPSINK_FLAG_ACTIVE, TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GUITHREADINFO, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId,
-    HICON, IsIconic, IsWindow, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetTimer,
-    ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
-    WM_INPUTLANGCHANGEREQUEST, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_OVERLAPPED,
+    DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowExW, FindWindowW,
+    GUITHREADINFO, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetWindowThreadProcessId, HICON, IsIconic, IsWindow, KillTimer, LWA_ALPHA, MSG, MSGFLT_ALLOW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_POPUP,
 };
-use windows_core::{GUID, PCWSTR};
+use windows_core::{GUID, Interface, PCWSTR, PWSTR, Result as WinResult, implement};
 
 pub const GUI_WINDOW_TITLE: &str = "UltiKey — Bộ gõ tiếng Việt";
 
 pub const TRAY_WINDOW_CLASS: &str = "UltiKeyModernTrayHiddenClass";
+const FOCUS_HELPER_CLASS: &str = "UltiKeyFocusHelperClass";
 const WM_TRAY_ICON: u32 = WM_APP + 50;
 const WM_TRAY_SYNC: u32 = WM_APP + 51;
 pub const WM_TRAY_SHOW_EXISTING: u32 = WM_APP + 52;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 53;
 const WM_TRAY_VE_STATE: u32 = WM_APP + 54;
+const WM_TRAY_TSF_PROFILE_CHANGED: u32 = WM_APP + 55;
 
 const TRAY_UID: u32 = 0x554B;
 const TIMER_TRAY_RETRY: usize = 1;
 const TIMER_CFG_POLL: usize = 2;
 const TIMER_VE_POLL: usize = 3;
-const TIMER_SINGLE_CLICK: usize = 4;
 const TIMER_VERIFY_SWITCH: usize = 5;
+const VERIFY_SWITCH_BUSY_RETRY_MS: u32 = 100;
+const VERIFY_SWITCH_WIN_SPACE_WAIT_MS: u32 = 350;
 const MAX_TRAY_RETRIES: u32 = 60;
 const LANGID_VIETNAMESE: u16 = 0x042A;
 const LANGID_ENGLISH_US: u16 = 0x0409;
@@ -87,12 +104,41 @@ static ACTIVE_VE_IS_VI: AtomicBool = AtomicBool::new(true);
 static ACTIVE_HKL_IS_VI: AtomicBool = AtomicBool::new(true);
 static LAST_SHOWN_IS_VI: AtomicBool = AtomicBool::new(true);
 static IGNORE_NEXT_LBUTTONUP: AtomicBool = AtomicBool::new(false);
+/// Last non-tray foreground desktop window (used to restore focus after tray clicks).
 static LAST_DESKTOP_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Last non-shell desktop window that actually exposes a readable HKL (never overwritten by Desktop/Progman).
+static LAST_HKL_HWND: AtomicIsize = AtomicIsize::new(0);
+/// PID of the app that reported per-app English pause (`WM_TRAY_VE_STATE(0)`); cleared on focus change to another PID.
+static PER_APP_DISABLED_PID: AtomicU32 = AtomicU32::new(0);
+/// Guard preventing our own `ActivateProfile` call from being misread by our TSF activation sink as an external user switch.
+static IN_SELF_ACTIVATE: AtomicBool = AtomicBool::new(false);
+/// Guard preventing overlapping `Win + Space` SendInput threads from interleaving keystrokes.
+static WIN_SPACE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Full pre-click state snapshot so a double-click (`WM_LBUTTONDBLCLK`) cleanly reverts every
+/// side-effect of click #1 (language switch, `cfg.enabled`, `app_states.json`, per-app PID).
+#[derive(Debug, Clone)]
+struct PreClickSnapshot {
+    was_vi: bool,
+    was_hkl_vi: bool,
+    was_ve_vi: bool,
+    was_cfg_enabled: bool,
+    was_per_app_disabled_pid: u32,
+    app_state_undo: Option<(String, Option<bool>)>,
+    did_switch_windows: bool,
+    clicked_at_ms: u64,
+}
+
+static PRE_CLICK_SNAP: Mutex<Option<PreClickSnapshot>> = Mutex::new(None);
 /// Pending Windows language switch target: -1 = none, 0 = ENG, 1 = VIE
 static PENDING_SWITCH_TARGET: AtomicI8 = AtomicI8::new(-1);
 static PENDING_SWITCH_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 static PENDING_SWITCH_MAX: AtomicU32 = AtomicU32::new(1);
-static TRAY_CFG_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+/// Whether `verify_pending_windows_switch` may restore foreground to `last_valid_desktop_hwnd()`
+/// before dispatching Tier 2 `Win + Space` (disabled on double-click revert and when showing Settings
+/// so verification never steals focus from or buries the UltiKey Settings window).
+static PENDING_SWITCH_RESTORE_FG: AtomicBool = AtomicBool::new(true);
+static TRAY_CFG_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
 
 #[derive(Debug, Clone)]
 pub enum TrayUiCommand {
@@ -142,6 +188,7 @@ impl TrayController {
 #[derive(Clone)]
 struct ThreadLocalTray {
     hwnd: HWND,
+    focus_hwnd: HWND,
     app_icon: Option<HICON>,
     vi_icon: Option<HICON>,
     en_icon: Option<HICON>,
@@ -156,8 +203,340 @@ struct ThreadLocalTray {
 static TRAY_CTX: Mutex<Option<ThreadLocalTray>> = Mutex::new(None);
 unsafe impl Send for ThreadLocalTray {}
 
+/// STA-confined TSF session owned exclusively by the tray thread so `EnumProfiles(0x042A)` sees
+/// UltiKey's TSF TIP (`type=1`), `ActivateProfile(..., TF_IPPMF_FORSESSION)` runs on an active
+/// TSF thread with a real `ITfDocumentMgr`, and external Windows `VIE`/`ENG` switches push
+/// instant `OnActivated` callbacks.
+#[implement(ITfInputProcessorProfileActivationSink)]
+struct TrayProfileSink {
+    tray_hwnd_raw: isize,
+}
+
+impl ITfInputProcessorProfileActivationSink_Impl for TrayProfileSink_Impl {
+    fn OnActivated(
+        &self,
+        _dwprofiletype: u32,
+        langid: u16,
+        _clsid: *const GUID,
+        _catid: *const GUID,
+        _guidprofile: *const GUID,
+        _hkl: HKL,
+        dwflags: u32,
+    ) -> WinResult<()> {
+        if (dwflags & TF_IPSINK_FLAG_ACTIVE) != 0
+            && !IN_SELF_ACTIVATE.load(Ordering::SeqCst)
+            && self.tray_hwnd_raw != 0
+        {
+            let is_vi = langid == LANGID_VIETNAMESE;
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.tray_hwnd_raw as *mut _)),
+                    WM_TRAY_TSF_PROFILE_CHANGED,
+                    WPARAM(usize::from(is_vi)),
+                    LPARAM(langid as isize),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+struct TrayTsfSession {
+    thread_mgr: ITfThreadMgr,
+    doc_mgr: Option<ITfDocumentMgr>,
+    profile_mgr: ITfInputProcessorProfileMgr,
+    sink_cookie: u32,
+}
+
+impl TrayTsfSession {
+    fn init(tray_hwnd: HWND) -> Option<Self> {
+        unsafe {
+            let thread_mgr: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER).ok()?;
+            let client_id = thread_mgr.Activate().ok()?;
+            let profile_mgr: ITfInputProcessorProfileMgr = CoCreateInstance(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .ok()?;
+
+            let doc_mgr = thread_mgr.CreateDocumentMgr().ok().inspect(|dm| {
+                let mut ctx = None;
+                let mut cookie = 0u32;
+                if dm
+                    .CreateContext(client_id, 0, None, &mut ctx, &mut cookie)
+                    .is_ok()
+                    && let Some(c) = ctx
+                {
+                    let _ = dm.Push(&c);
+                }
+            });
+
+            let sink_cookie = if !tray_hwnd.0.is_null()
+                && let Ok(src) = thread_mgr.cast::<ITfSource>()
+            {
+                let sink: ITfInputProcessorProfileActivationSink = TrayProfileSink {
+                    tray_hwnd_raw: tray_hwnd.0 as isize,
+                }
+                .into();
+                src.AdviseSink(&ITfInputProcessorProfileActivationSink::IID, &sink)
+                    .unwrap_or(TF_INVALID_COOKIE)
+            } else {
+                TF_INVALID_COOKIE
+            };
+
+            Some(Self {
+                thread_mgr,
+                doc_mgr,
+                profile_mgr,
+                sink_cookie,
+            })
+        }
+    }
+
+    fn focus_document(&self) {
+        if let Some(ref dm) = self.doc_mgr {
+            unsafe {
+                let _ = self.thread_mgr.SetFocus(dm);
+            }
+        }
+    }
+
+    fn select_profile(
+        &self,
+        to_vietnamese: bool,
+        target_hkl: Option<HKL>,
+    ) -> Option<TF_INPUTPROCESSORPROFILE> {
+        let target_langid = target_hkl.map(hkl_langid).unwrap_or(if to_vietnamese {
+            LANGID_VIETNAMESE
+        } else {
+            LANGID_ENGLISH_US
+        });
+        unsafe {
+            let enum_prof = self.profile_mgr.EnumProfiles(target_langid).ok()?;
+            let mut best: Option<TF_INPUTPROCESSORPROFILE> = None;
+            loop {
+                let mut arr = [TF_INPUTPROCESSORPROFILE::default(); 8];
+                let mut fetched = 0u32;
+                let hr = enum_prof.Next(&mut arr, &mut fetched);
+                if fetched == 0 {
+                    break;
+                }
+                for p in &arr[..fetched as usize] {
+                    if p.langid != target_langid {
+                        continue;
+                    }
+                    if to_vietnamese {
+                        if p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
+                            && p.clsid == CLSID_ULTIKEY_TEXT_SERVICE
+                            && p.guidProfile == GUID_ULTIKEY_PROFILE
+                        {
+                            return Some(*p);
+                        }
+                        if best.is_none() {
+                            best = Some(*p);
+                        }
+                    } else if p.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT {
+                        if target_hkl.is_none_or(|h| p.hkl == h) {
+                            return Some(*p);
+                        }
+                        if best.is_none() {
+                            best = Some(*p);
+                        }
+                    } else if best.is_none() {
+                        best = Some(*p);
+                    }
+                }
+                if hr.is_err() || fetched < 8 {
+                    break;
+                }
+            }
+            best
+        }
+    }
+
+    fn activate_profile(&self, to_vietnamese: bool, target_hkl: Option<HKL>) -> bool {
+        struct SelfActivateGuard;
+        impl Drop for SelfActivateGuard {
+            fn drop(&mut self) {
+                IN_SELF_ACTIVATE.store(false, Ordering::SeqCst);
+            }
+        }
+        IN_SELF_ACTIVATE.store(true, Ordering::SeqCst);
+        let _guard = SelfActivateGuard;
+
+        let target_langid = target_hkl.map(hkl_langid).unwrap_or(if to_vietnamese {
+            LANGID_VIETNAMESE
+        } else {
+            LANGID_ENGLISH_US
+        });
+
+        unsafe {
+            // 1. Prefer exact registered TF_INPUTPROCESSORPROFILE from EnumProfiles (now sees UltiKey TIP!)
+            if let Some(p) = self.select_profile(to_vietnamese, target_hkl) {
+                let flags = if p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR {
+                    TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE
+                } else {
+                    TF_IPPMF_FORSESSION
+                };
+                if self
+                    .profile_mgr
+                    .ActivateProfile(
+                        p.dwProfileType,
+                        p.langid,
+                        &p.clsid,
+                        &p.guidProfile,
+                        p.hkl,
+                        flags,
+                    )
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+
+            // 2. Direct ActivateProfile fallback
+            let direct = if to_vietnamese {
+                self.profile_mgr.ActivateProfile(
+                    TF_PROFILETYPE_INPUTPROCESSOR,
+                    LANGID_VIETNAMESE,
+                    &CLSID_ULTIKEY_TEXT_SERVICE,
+                    &GUID_ULTIKEY_PROFILE,
+                    HKL(std::ptr::null_mut()),
+                    TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE,
+                )
+            } else {
+                let zero = GUID::zeroed();
+                let hkl = target_hkl.unwrap_or(HKL(0x0409_0409usize as *mut _));
+                self.profile_mgr.ActivateProfile(
+                    TF_PROFILETYPE_KEYBOARDLAYOUT,
+                    target_langid,
+                    &zero,
+                    &zero,
+                    hkl,
+                    TF_IPPMF_FORSESSION,
+                )
+            };
+            if direct.is_ok() {
+                return true;
+            }
+
+            // 3. Legacy ITfInputProcessorProfiles::ChangeCurrentLanguage fallback
+            if let Ok(profs) = CoCreateInstance::<_, ITfInputProcessorProfiles>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) && profs.ChangeCurrentLanguage(target_langid).is_ok()
+            {
+                return true;
+            }
+
+            if let Err(err) = direct {
+                log_line(
+                    LogLevel::Warn,
+                    "ultikey-gui",
+                    None,
+                    &format!(
+                        "TSF ActivateProfile(to_vi={to_vietnamese}, lang=0x{target_langid:04X}) failed: {err:?}"
+                    ),
+                );
+            }
+            false
+        }
+    }
+
+    fn shutdown(self) {
+        unsafe {
+            if self.sink_cookie != TF_INVALID_COOKIE
+                && let Ok(src) = self.thread_mgr.cast::<ITfSource>()
+            {
+                let _ = src.UnadviseSink(self.sink_cookie);
+            }
+            let _ = self.thread_mgr.Deactivate();
+        }
+    }
+}
+
+thread_local! {
+    static TRAY_TSF: RefCell<Option<TrayTsfSession>> = const { RefCell::new(None) };
+}
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+unsafe extern "system" fn focus_helper_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Create an invisible 1x1 off-screen layered tool window (`alpha = 0`) that can briefly receive
+/// real foreground + TSF focus during tray click handling (with zero taskbar button and zero visual flash).
+fn create_focus_helper_window(hinstance: HINSTANCE) -> Option<HWND> {
+    let cls_w = to_wide_null(FOCUS_HELPER_CLASS);
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(focus_helper_wndproc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(cls_w.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            PCWSTR(cls_w.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .ok()?;
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        Some(hwnd)
+    }
+}
+
+unsafe extern "system" fn foreground_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND || hwnd.0.is_null() {
+        return;
+    }
+    if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let cls = get_window_class_name(hwnd);
+    if is_tray_or_switcher_class(&cls) {
+        return;
+    }
+    record_desktop_foreground(hwnd);
+    if let Some(st) = snapshot_tray() {
+        poll_foreground_hkl(&st, true);
+    }
 }
 
 pub fn spawn_tray(
@@ -173,6 +552,9 @@ pub fn spawn_tray(
     let hwnd_slot = hwnd_raw.clone();
 
     thread::spawn(move || {
+        let hr_com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let need_uninit = hr_com.is_ok();
+
         let cls_w = to_wide_null(TRAY_WINDOW_CLASS);
         let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else {
             let err = unsafe { GetLastError().0 };
@@ -183,6 +565,9 @@ pub fn spawn_tray(
                 &format!("Tray thread GetModuleHandleW failed (err={err})"),
             );
             let _ = ready_tx.try_send(());
+            if need_uninit {
+                unsafe { CoUninitialize() };
+            }
             return;
         };
         let hinstance: HINSTANCE = hmod.into();
@@ -221,8 +606,13 @@ pub fn spawn_tray(
                 &format!("Tray thread CreateWindowExW failed (err={err})"),
             );
             let _ = ready_tx.try_send(());
+            if need_uninit {
+                unsafe { CoUninitialize() };
+            }
             return;
         };
+
+        let focus_hwnd = create_focus_helper_window(hinstance).unwrap_or_default();
 
         unsafe {
             let tb_w = to_wide_null("TaskbarCreated");
@@ -235,6 +625,24 @@ pub fn spawn_tray(
                 let _ = ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, None);
             }
         }
+
+        if let Some(session) = TrayTsfSession::init(hwnd) {
+            TRAY_TSF.with(|cell| {
+                *cell.borrow_mut() = Some(session);
+            });
+        }
+
+        let win_event_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
 
         if let Ok(mut slot) = hwnd_slot.lock() {
             *slot = hwnd.0 as isize;
@@ -255,6 +663,7 @@ pub fn spawn_tray(
 
         let state = ThreadLocalTray {
             hwnd,
+            focus_hwnd,
             app_icon,
             vi_icon,
             en_icon,
@@ -307,6 +716,18 @@ pub fn spawn_tray(
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 DispatchMessageW(&msg);
             }
+            if !win_event_hook.0.is_null() {
+                let _ = UnhookWinEvent(win_event_hook);
+            }
+        }
+
+        TRAY_TSF.with(|cell| {
+            if let Some(session) = cell.borrow_mut().take() {
+                session.shutdown();
+            }
+        });
+        if need_uninit {
+            unsafe { CoUninitialize() };
         }
     });
 
@@ -568,18 +989,129 @@ fn is_tray_or_switcher_class(cls: &str) -> bool {
             | "Shell_InputSwitchDismissOverlay"
             | "Windows.UI.Core.CoreWindow"
             | "UltiKeyModernTrayFlyoutClass"
+            | TRAY_WINDOW_CLASS
+            | FOCUS_HELPER_CLASS
     )
 }
 
-fn is_shell_desktop_or_terminal_class(cls: &str) -> bool {
-    matches!(
-        cls,
-        "Progman" | "WorkerW" | "ApplicationFrameWindow" | "CASCADIA_HOSTING_WINDOW_CLASS"
-    )
+fn is_bare_desktop_class(cls: &str) -> bool {
+    matches!(cls, "Progman" | "WorkerW")
+}
+
+fn is_desktop_wallpaper_class(cls: &str) -> bool {
+    is_bare_desktop_class(cls) || cls == "ApplicationFrameWindow"
 }
 
 fn hkl_langid(hkl: HKL) -> u16 {
     ((hkl.0 as usize) & 0xFFFF) as u16
+}
+
+/// Decode `WM_TRAY_VE_STATE` `lparam` (`(sender_pid << 1) | user_toggled`), remaining 100%
+/// backwards-compatible with legacy `0`/`1` payloads from older `ultikey_tsf.dll` instances.
+fn decode_tray_ve_lparam(raw: usize) -> (bool, u32) {
+    let user_toggled = (raw & 1) != 0;
+    let sender_pid = (raw >> 1) as u32;
+    (user_toggled, sender_pid)
+}
+
+/// Pure admission filter for `WM_TRAY_VE_STATE`:
+/// - Rejects non-user-toggled focus bounces while a tray V<->E switch is settling.
+/// - Rejects self-notifications from `UltiKey.exe`'s own `TrayTsfSession`/`focus_hwnd` unless
+///   UltiKey's Settings GUI window is actually in the foreground.
+/// - Rejects late async notifications from a background process after foreground has moved away.
+fn should_accept_tray_ve_state(
+    user_toggled: bool,
+    sender_pid: u32,
+    my_pid: u32,
+    fg_pid: u32,
+    gui_is_fg: bool,
+    pending_target: i8,
+) -> bool {
+    if pending_target != -1 && !user_toggled {
+        return false;
+    }
+    if !user_toggled && sender_pid != 0 {
+        if sender_pid == my_pid && !gui_is_fg {
+            return false;
+        }
+        if fg_pid != 0 && fg_pid != sender_pid {
+            return false;
+        }
+    }
+    true
+}
+
+fn current_non_tray_foreground_pid() -> (u32, bool) {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return (0, false);
+    }
+    let gui_is_fg = find_gui_hwnd().is_some_and(|gh| gh == fg);
+    let cls = get_window_class_name(fg);
+    if is_tray_or_switcher_class(&cls) {
+        return (0, gui_is_fg);
+    }
+    let effective = resolve_effective_input_hwnd(fg, &cls);
+    (get_window_pid(effective), gui_is_fg)
+}
+
+fn is_per_app_disabled_for_current_fg() -> bool {
+    let disabled_pid = PER_APP_DISABLED_PID.load(Ordering::SeqCst);
+    if disabled_pid == 0 {
+        return false;
+    }
+    let (fg_pid, _) = current_non_tray_foreground_pid();
+    if fg_pid != 0 {
+        return fg_pid == disabled_pid;
+    }
+    if let Some(lh) = last_valid_desktop_hwnd() {
+        let cls = get_window_class_name(lh);
+        let effective = resolve_effective_input_hwnd(lh, &cls);
+        let last_pid = get_window_pid(effective);
+        if last_pid != 0 {
+            return last_pid == disabled_pid;
+        }
+    }
+    false
+}
+
+fn get_window_pid(hwnd: HWND) -> u32 {
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+fn get_window_process_exe_lower(hwnd: HWND) -> Option<String> {
+    let pid = get_window_pid(hwnd);
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            hproc,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(hproc);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        std::path::Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+    }
 }
 
 fn list_installed_hkls() -> Vec<HKL> {
@@ -631,7 +1163,8 @@ fn resolve_effective_input_hwnd(hwnd: HWND, cls: &str) -> HWND {
     hwnd
 }
 
-/// Read whether a specific non-tray window's UI thread currently uses Vietnamese (`0x042A`).
+/// Read whether a specific non-tray window's UI thread (or its focused child thread, e.g. XAML Island
+/// inside Windows Terminal) currently uses Vietnamese (`0x042A`).
 fn read_window_layout_is_vi(hwnd: HWND) -> Option<bool> {
     if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
         return None;
@@ -643,22 +1176,37 @@ fn read_window_layout_is_vi(hwnd: HWND) -> Option<bool> {
     } else {
         get_window_class_name(target)
     };
-    if is_shell_desktop_or_terminal_class(&target_cls) {
+    if is_desktop_wallpaper_class(&target_cls) {
         return None;
     }
+    let my_tid = unsafe { GetCurrentThreadId() };
     let tid = unsafe { GetWindowThreadProcessId(target, None) };
-    if tid == 0 || tid == unsafe { GetCurrentThreadId() } {
+    if tid == 0 || tid == my_tid {
         return None;
     }
-    let hkl = unsafe { GetKeyboardLayout(tid) };
+
+    // Prefer focused child window's thread when it differs (handles hosted controls / islands)
+    let mut effective_tid = tid;
+    let mut gti = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() && !gti.hwndFocus.0.is_null() {
+        let focus_tid = unsafe { GetWindowThreadProcessId(gti.hwndFocus, None) };
+        if focus_tid != 0 && focus_tid != my_tid {
+            effective_tid = focus_tid;
+        }
+    }
+
+    let hkl = unsafe { GetKeyboardLayout(effective_tid) };
     if hkl.0.is_null() {
         return None;
     }
     Some(hkl_langid(hkl) == LANGID_VIETNAMESE)
 }
 
-fn last_valid_desktop_hwnd() -> Option<HWND> {
-    let raw = LAST_DESKTOP_HWND.load(Ordering::SeqCst);
+fn load_valid_hwnd(slot: &AtomicIsize) -> Option<HWND> {
+    let raw = slot.load(Ordering::SeqCst);
     if raw == 0 {
         return None;
     }
@@ -666,14 +1214,53 @@ fn last_valid_desktop_hwnd() -> Option<HWND> {
     if unsafe { IsWindow(Some(hwnd)).as_bool() } {
         Some(hwnd)
     } else {
-        LAST_DESKTOP_HWND.store(0, Ordering::SeqCst);
+        slot.store(0, Ordering::SeqCst);
         None
     }
 }
 
-/// Post `WM_INPUTLANGCHANGEREQUEST` to a target top-level window AND its focused child window
-/// (from `GetGUIThreadInfo`), which is the exact Win32 path used by Windows' own input switcher.
+fn last_valid_desktop_hwnd() -> Option<HWND> {
+    load_valid_hwnd(&LAST_DESKTOP_HWND)
+}
+
+fn last_valid_hkl_hwnd() -> Option<HWND> {
+    load_valid_hwnd(&LAST_HKL_HWND)
+}
+
+/// Update tracked foreground desktop window + HKL source window, and clear any stale per-app
+/// English pause flag as soon as focus leaves that process.
+fn record_desktop_foreground(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    LAST_DESKTOP_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    if read_window_layout_is_vi(hwnd).is_some() {
+        LAST_HKL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    }
+    let cls = get_window_class_name(hwnd);
+    let effective = resolve_effective_input_hwnd(hwnd, &cls);
+    let fg_pid = get_window_pid(effective);
+    clear_per_app_disable_if_pid_changed(fg_pid);
+}
+
+fn clear_per_app_disable_if_pid_changed(fg_pid: u32) -> bool {
+    let disabled_pid = PER_APP_DISABLED_PID.load(Ordering::SeqCst);
+    if disabled_pid != 0 && fg_pid != 0 && fg_pid != disabled_pid {
+        PER_APP_DISABLED_PID.store(0, Ordering::SeqCst);
+        ACTIVE_VE_IS_VI.store(ACTIVE_HKL_IS_VI.load(Ordering::SeqCst), Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
+}
+
+/// Post `WM_INPUTLANGCHANGEREQUEST` to a target window and its focused child.
+/// Retained for direct Win32 HKL testing; NOT used to switch away from UltiKey's TSF TIP
+/// because `DefWindowProcW(WM_INPUTLANGCHANGEREQUEST)` mutates legacy `GetKeyboardLayout`
+/// without deactivating TSF or updating the Windows 10/11 taskbar `VIE`/`ENG` indicator.
+#[cfg(test)]
 fn post_lang_change_request_to_window(hwnd: HWND, target_hkl: HKL) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::WM_INPUTLANGCHANGEREQUEST;
     if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
         return false;
     }
@@ -713,226 +1300,189 @@ fn post_lang_change_request_to_window(hwnd: HWND, target_hkl: HKL) -> bool {
     posted
 }
 
-/// Activate the target profile at the TSF session level (`TF_IPPMF_FORSESSION`, intentionally
-/// WITHOUT `TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE`, which defers switching instead of switching now).
-fn activate_tsf_profile_for_session(to_vietnamese: bool, target_hkl: Option<HKL>) -> bool {
-    let target_langid = target_hkl.map(hkl_langid).unwrap_or(if to_vietnamese {
-        LANGID_VIETNAMESE
-    } else {
-        LANGID_ENGLISH_US
-    });
-    unsafe {
-        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = hr_init.is_ok();
-        let ok = (|| -> bool {
-            let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
-                &CLSID_TF_InputProcessorProfiles,
-                None,
-                CLSCTX_INPROC_SERVER,
-            ) else {
-                return false;
-            };
-
-            // 1. Prefer the exact registered TF_INPUTPROCESSORPROFILE from EnumProfiles(target_langid)
-            if let Ok(enum_prof) = mgr.EnumProfiles(target_langid) {
-                let mut best: Option<TF_INPUTPROCESSORPROFILE> = None;
-                loop {
-                    let mut arr = [TF_INPUTPROCESSORPROFILE::default(); 8];
-                    let mut fetched = 0u32;
-                    let hr = enum_prof.Next(&mut arr, &mut fetched);
-                    if fetched == 0 {
-                        break;
-                    }
-                    for p in &arr[..fetched as usize] {
-                        if p.langid != target_langid {
-                            continue;
-                        }
-                        if to_vietnamese {
-                            if p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
-                                && p.clsid == CLSID_ULTIKEY_TEXT_SERVICE
-                                && p.guidProfile == GUID_ULTIKEY_PROFILE
-                            {
-                                best = Some(*p);
-                                break;
-                            }
-                            if best.is_none() {
-                                best = Some(*p);
-                            }
-                        } else if p.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT {
-                            if target_hkl.is_none_or(|h| p.hkl == h) {
-                                best = Some(*p);
-                                break;
-                            }
-                            if best.is_none() {
-                                best = Some(*p);
-                            }
-                        } else if best.is_none() {
-                            best = Some(*p);
-                        }
-                    }
-                    if hr.is_err() || fetched < 8 {
-                        break;
-                    }
-                }
-                if let Some(p) = best {
-                    let flags = if p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR {
-                        TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE
-                    } else {
-                        TF_IPPMF_FORSESSION
-                    };
-                    if mgr
-                        .ActivateProfile(
-                            p.dwProfileType,
-                            p.langid,
-                            &p.clsid,
-                            &p.guidProfile,
-                            p.hkl,
-                            flags,
-                        )
-                        .is_ok()
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            // 2. Direct ActivateProfile fallback
-            let direct = if to_vietnamese {
-                mgr.ActivateProfile(
-                    TF_PROFILETYPE_INPUTPROCESSOR,
-                    LANGID_VIETNAMESE,
-                    &CLSID_ULTIKEY_TEXT_SERVICE,
-                    &GUID_ULTIKEY_PROFILE,
-                    HKL(std::ptr::null_mut()),
-                    TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE,
-                )
-            } else {
-                let zero = GUID::zeroed();
-                let hkl = target_hkl.unwrap_or(HKL(0x0409_0409usize as *mut _));
-                mgr.ActivateProfile(
-                    TF_PROFILETYPE_KEYBOARDLAYOUT,
-                    target_langid,
-                    &zero,
-                    &zero,
-                    hkl,
-                    TF_IPPMF_FORSESSION,
-                )
-            };
-            if direct.is_ok() {
-                return true;
-            }
-
-            // 3. Legacy ITfInputProcessorProfiles::ChangeCurrentLanguage fallback
-            if let Ok(profs) = CoCreateInstance::<_, ITfInputProcessorProfiles>(
-                &CLSID_TF_InputProcessorProfiles,
-                None,
-                CLSCTX_INPROC_SERVER,
-            ) && profs.ChangeCurrentLanguage(target_langid).is_ok()
-            {
-                return true;
-            }
-
-            if let Err(err) = direct {
-                log_line(
-                    LogLevel::Warn,
-                    "ultikey-gui",
-                    None,
-                    &format!(
-                        "TSF ActivateProfile(to_vi={to_vietnamese}, lang=0x{target_langid:04X}) failed: {err:?}"
-                    ),
-                );
-            }
-            false
-        })();
-        if need_uninit {
-            CoUninitialize();
+/// Briefly take real foreground + TSF document focus on our invisible 1x1 `focus_hwnd` (succeeding
+/// via Windows' tray-click foreground grant), activate the target TSF profile at the session level,
+/// and hand foreground directly to `restore_hwnd` BEFORE hiding `focus_hwnd` (hiding first would
+/// surrender our foreground lock and cause `SetForegroundWindow(lh)` to fail).
+fn activate_tsf_profile_with_focus(
+    st: &ThreadLocalTray,
+    to_vietnamese: bool,
+    target_hkl: Option<HKL>,
+    restore_hwnd: Option<HWND>,
+) -> bool {
+    let have_helper = !st.focus_hwnd.0.is_null() && unsafe { IsWindow(Some(st.focus_hwnd)).as_bool() };
+    if have_helper {
+        unsafe {
+            let _ = ShowWindow(st.focus_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(st.focus_hwnd);
         }
-        ok
     }
+
+    let ok = TRAY_TSF.with(|cell| {
+        if let Some(ref session) = *cell.borrow() {
+            session.focus_document();
+            session.activate_profile(to_vietnamese, target_hkl)
+        } else {
+            false
+        }
+    });
+
+    // Transfer foreground WHILE `focus_hwnd` still owns foreground rights, THEN hide `focus_hwnd`.
+    if let Some(lh) = restore_hwnd
+        && unsafe { IsWindow(Some(lh)).as_bool() }
+    {
+        unsafe {
+            let _ = SetForegroundWindow(lh);
+        }
+    }
+    if have_helper {
+        unsafe {
+            let _ = ShowWindow(st.focus_hwnd, SW_HIDE);
+        }
+    }
+    ok
+}
+
+/// Hand foreground focus cleanly back to `target_hwnd` by briefly taking foreground on `focus_hwnd`
+/// during the tray-click foreground grant, transferring foreground to `target_hwnd` BEFORE hiding.
+fn handoff_foreground_to(st: &ThreadLocalTray, target_hwnd: Option<HWND>) {
+    let Some(lh) = target_hwnd else {
+        return;
+    };
+    if unsafe { !IsWindow(Some(lh)).as_bool() } {
+        return;
+    }
+    let have_helper = !st.focus_hwnd.0.is_null() && unsafe { IsWindow(Some(st.focus_hwnd)).as_bool() };
+    unsafe {
+        if have_helper {
+            let _ = ShowWindow(st.focus_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(st.focus_hwnd);
+        }
+        let _ = SetForegroundWindow(lh);
+        if have_helper {
+            let _ = ShowWindow(st.focus_hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Build balanced `SendInput` events for a single `Win + Space` tap with real hardware scan codes.
+fn build_win_space_inputs() -> [INPUT; 4] {
+    let make_key = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
+                    flags: KEYBD_EVENT_FLAGS|
+     -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    };
+    [
+        make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+        make_key(VK_SPACE, KEYBD_EVENT_FLAGS(0)),
+        make_key(VK_SPACE, KEYEVENTF_KEYUP),
+        make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ]
 }
 
 /// Native Windows 10/11 system input switcher fallback (`Win + Space`), executed on a short
-/// background thread ONLY when direct `WM_INPUTLANGCHANGEREQUEST` + TSF `ActivateProfile`
-/// could not flip a protected/UWP/Admin/Desktop target.
-fn send_win_space_async() {
-    thread::spawn(|| unsafe {
-        // Never fire Win+Space if user is physically holding Ctrl/Alt/Shift/Win
-        let mods_held = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-            .iter()
-            .any(|vk| (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0);
-        if mods_held {
-            return;
-        }
-        let make_key = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
-                        flags: KEYBD_EVENT_FLAGS|
-         -> INPUT {
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
+/// background thread ONLY when Tier 1 TSF `ActivateProfile` did not flip a per-window/Admin/UWP
+/// target. Serialized via `WIN_SPACE_IN_FLIGHT` so overlapping calls never interleave `VK_LWIN`.
+fn send_win_space_async() -> bool {
+    if WIN_SPACE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    if thread::Builder::new()
+        .name("ultikey-win-space".to_string())
+        .spawn(|| {
+            struct InFlightGuard;
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    WIN_SPACE_IN_FLIGHT.store(false, Ordering::SeqCst);
+                }
             }
-        };
-        let lwin_down = [make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY)];
-        let space_down = [make_key(VK_SPACE, KEYBD_EVENT_FLAGS(0))];
-        let space_up = [make_key(VK_SPACE, KEYEVENTF_KEYUP)];
-        let lwin_up = [make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)];
-        let sz = std::mem::size_of::<INPUT>() as i32;
+            let _guard = InFlightGuard;
+            unsafe {
+                // Never fire Win+Space if user is physically holding Ctrl/Alt/Shift/Win
+                let mods_held = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+                    .iter()
+                    .any(|vk| (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0);
+                if mods_held {
+                    return;
+                }
+                let seq = build_win_space_inputs();
+                let sz = std::mem::size_of::<INPUT>() as i32;
 
-        let _ = SendInput(&lwin_down, sz);
-        thread::sleep(std::time::Duration::from_millis(15));
-        let _ = SendInput(&space_down, sz);
-        thread::sleep(std::time::Duration::from_millis(25));
-        let _ = SendInput(&space_up, sz);
-        thread::sleep(std::time::Duration::from_millis(25));
-        let _ = SendInput(&lwin_up, sz);
-    });
+                let _ = SendInput(&seq[0..1], sz);
+                thread::sleep(std::time::Duration::from_millis(18));
+                let _ = SendInput(&seq[1..2], sz);
+                thread::sleep(std::time::Duration::from_millis(25));
+                let _ = SendInput(&seq[2..3], sz);
+                thread::sleep(std::time::Duration::from_millis(25));
+                let _ = SendInput(&seq[3..4], sz);
+            }
+        })
+        .is_err()
+    {
+        WIN_SPACE_IN_FLIGHT.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
 }
 
 fn is_session_profile_vietnamese() -> Option<bool> {
-    unsafe {
-        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = hr_init.is_ok();
-        let res = (|| -> Option<bool> {
-            let mgr: ITfInputProcessorProfileMgr = CoCreateInstance(
-                &CLSID_TF_InputProcessorProfiles,
-                None,
-                CLSCTX_INPROC_SERVER,
-            )
-            .ok()?;
-            let mut prof = TF_INPUTPROCESSORPROFILE::default();
-            mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut prof)
+    TRAY_TSF.with(|cell| {
+        let guard = cell.borrow();
+        let session = guard.as_ref()?;
+        let mut prof = TF_INPUTPROCESSORPROFILE::default();
+        unsafe {
+            session
+                .profile_mgr
+                .GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut prof)
                 .ok()?;
-            Some(prof.langid == LANGID_VIETNAMESE)
-        })();
-        if need_uninit {
-            CoUninitialize();
         }
-        res
-    }
+        Some(prof.langid == LANGID_VIETNAMESE)
+    })
 }
 
-/// Read the active keyboard layout from an EXTERNAL window thread only (never falling back to
-/// UltiKey's own hidden tray thread, which `ActivateProfile` already modified).
+/// Read the active keyboard layout from an EXTERNAL desktop window thread only (never falling back
+/// to UltiKey's own tray thread). When the user's active surface is bare Desktop (`Progman` /
+/// `WorkerW`), reads `Shell_TrayWnd`'s HKL instead of a stale background window's `LAST_HKL_HWND`.
 fn read_external_window_is_vi() -> Option<bool> {
     let fg = unsafe { GetForegroundWindow() };
     if !fg.0.is_null() {
         let cls = get_window_class_name(fg);
         if !is_tray_or_switcher_class(&cls) {
-            LAST_DESKTOP_HWND.store(fg.0 as isize, Ordering::SeqCst);
+            record_desktop_foreground(fg);
+            if is_bare_desktop_class(&cls) {
+                return read_shell_tray_is_vi();
+            }
             if let Some(is_vi) = read_window_layout_is_vi(fg) {
                 return Some(is_vi);
             }
         }
     }
-    if let Some(last_hwnd) = last_valid_desktop_hwnd()
-        && let Some(is_vi) = read_window_layout_is_vi(last_hwnd)
+    if let Some(last_hwnd) = last_valid_desktop_hwnd() {
+        let last_cls = get_window_class_name(last_hwnd);
+        if is_bare_desktop_class(&last_cls) {
+            return read_shell_tray_is_vi();
+        }
+        if let Some(is_vi) = read_window_layout_is_vi(last_hwnd) {
+            return Some(is_vi);
+        }
+    }
+    if let Some(hkl_hwnd) = last_valid_hkl_hwnd()
+        && let Some(is_vi) = read_window_layout_is_vi(hkl_hwnd)
     {
         return Some(is_vi);
     }
@@ -966,8 +1516,13 @@ fn poll_foreground_hkl(st: &ThreadLocalTray, refresh_icon: bool) {
     }
     let prev = ACTIVE_HKL_IS_VI.swap(is_vi_hkl, Ordering::SeqCst);
     if is_vi_hkl != prev {
-        // Synchronize UltiKey's tray state directly with Windows' VIE/ENG switch
-        ACTIVE_VE_IS_VI.store(is_vi_hkl, Ordering::SeqCst);
+        // Synchronize UltiKey's tray state directly with Windows' VIE/ENG switch, while
+        // preserving an active per-app Blue E pause if the foreground app ALREADY reported it
+        // right as Windows entered VIE (e.g. `code.exe` in `english_apps`).
+        if !is_vi_hkl || !is_per_app_disabled_for_current_fg() {
+            PER_APP_DISABLED_PID.store(0, Ordering::SeqCst);
+            ACTIVE_VE_IS_VI.store(is_vi_hkl, Ordering::SeqCst);
+        }
     }
     if refresh_icon {
         let global_enabled = st.shared_cfg.lock().map(|g| g.enabled).unwrap_or(true);
@@ -978,9 +1533,155 @@ fn poll_foreground_hkl(st: &ThreadLocalTray, refresh_icon: bool) {
     }
 }
 
-/// Verify after Tier 1 (`WM_INPUTLANGCHANGEREQUEST` + TSF `ActivateProfile`) whether Windows
-/// actually flipped to the requested language; if a UWP/Admin/Desktop target ignored it,
-/// transparently invoke Windows' native `Win + Space` switcher.
+/// Read `Shell_TrayWnd`'s own thread HKL as a secondary verification oracle when the user is on
+/// a bare Desktop with zero open application windows (prevents Tier 2 `Win+Space` from toggling
+/// back when Tier 1 already switched Explorer's taskbar).
+fn read_shell_tray_is_vi() -> Option<bool> {
+    let tray_cls = to_wide_null("Shell_TrayWnd");
+    let shell_tray = unsafe { FindWindowW(PCWSTR(tray_cls.as_ptr()), PCWSTR::null()).ok()? };
+    if shell_tray.0.is_null() {
+        return None;
+    }
+    let tid = unsafe { GetWindowThreadProcessId(shell_tray, None) };
+    if tid == 0 {
+        return None;
+    }
+    let hkl = unsafe { GetKeyboardLayout(tid) };
+    if hkl.0.is_null() {
+        return None;
+    }
+    Some(hkl_langid(hkl) == LANGID_VIETNAMESE)
+}
+
+/// Whether `verify_pending_windows_switch` should restore foreground to `last_valid_desktop_hwnd()`
+/// before sending Tier 2 `Win + Space`. Never steals focus away from the UltiKey Settings window
+/// (e.g. after a double-click revert + `show_gui_window`, or when Settings is already foreground).
+fn should_restore_foreground_on_verify(
+    allow_restore_fg: bool,
+    gui_is_fg: bool,
+    target_is_gui: bool,
+) -> bool {
+    if !allow_restore_fg {
+        return false;
+    }
+    if gui_is_fg && !target_is_gui {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTsfProfileAction {
+    /// No switch is pending; apply external TSF profile change immediately.
+    ApplyExternal,
+    /// Pending switch is confirmed by an external window (`external_is_vi == Some(want_vi)`).
+    ConfirmPending,
+    /// Pending switch is not yet externally confirmed (including `external_is_vi == None`);
+    /// keep `TIMER_VERIFY_SWITCH` armed so verification still runs.
+    KeepWaiting,
+}
+
+fn evaluate_tsf_profile_change(
+    pending: i8,
+    reported_is_vi: bool,
+    external_is_vi: Option<bool>,
+) -> PendingTsfProfileAction {
+    if pending == -1 {
+        return PendingTsfProfileAction::ApplyExternal;
+    }
+    let want_vi = pending == 1;
+    if reported_is_vi == want_vi && external_is_vi == Some(want_vi) {
+        PendingTsfProfileAction::ConfirmPending
+    } else {
+        PendingTsfProfileAction::KeepWaiting
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VerifySwitchInput {
+    pending: i8,
+    attempt: u32,
+    max_cfg: u32,
+    external_is_vi: Option<bool>,
+    shell_tray_is_vi: Option<bool>,
+    allow_restore_fg: bool,
+    gui_is_fg: bool,
+    target_is_gui: bool,
+    win_space_busy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifySwitchOutcome {
+    Idle,
+    Confirmed { want_vi: bool },
+    DeferredBusy { delay_ms: u32 },
+    DispatchedWait { delay_ms: u32 },
+    DispatchedOptimistic { want_vi: bool },
+    Exhausted { real_vi: bool },
+}
+
+fn step_pending_windows_switch<FRestore, FSend, FSession>(
+    input: VerifySwitchInput,
+    restore_fg: FRestore,
+    send_win_space: FSend,
+    read_session_is_vi: FSession,
+) -> VerifySwitchOutcome
+where
+    FRestore: FnOnce(),
+    FSend: FnOnce() -> bool,
+    FSession: FnOnce() -> Option<bool>,
+{
+    if input.pending == -1 {
+        return VerifySwitchOutcome::Idle;
+    }
+    let want_vi = input.pending == 1;
+    let observed_is_vi = input.external_is_vi.or(input.shell_tray_is_vi);
+
+    if observed_is_vi == Some(want_vi) {
+        return VerifySwitchOutcome::Confirmed { want_vi };
+    }
+
+    let max_attempts = if input.external_is_vi.is_none() {
+        1
+    } else {
+        input.max_cfg.clamp(1, 4)
+    };
+    if input.attempt < max_attempts {
+        if input.win_space_busy {
+            return VerifySwitchOutcome::DeferredBusy {
+                delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS,
+            };
+        }
+        if should_restore_foreground_on_verify(
+            input.allow_restore_fg,
+            input.gui_is_fg,
+            input.target_is_gui,
+        ) {
+            restore_fg();
+        }
+        if !send_win_space() {
+            return VerifySwitchOutcome::DeferredBusy {
+                delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS,
+            };
+        }
+        if input.external_is_vi.is_some() {
+            VerifySwitchOutcome::DispatchedWait {
+                delay_ms: VERIFY_SWITCH_WIN_SPACE_WAIT_MS,
+            }
+        } else {
+            VerifySwitchOutcome::DispatchedOptimistic { want_vi }
+        }
+    } else {
+        let real_vi = observed_is_vi
+            .or_else(read_session_is_vi)
+            .unwrap_or(want_vi);
+        VerifySwitchOutcome::Exhausted { real_vi }
+    }
+}
+
+/// Verify after Tier 1 (focused TSF `ActivateProfile`) whether Windows actually flipped to the
+/// requested language; if per-window input mode, an Admin/UWP window, or `ctfmon` didn't push the
+/// switch, invoke Windows' native `Win + Space` switcher and wait cleanly for it to commit.
 fn verify_pending_windows_switch(st: &ThreadLocalTray) {
     unsafe {
         let _ = KillTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH);
@@ -989,109 +1690,135 @@ fn verify_pending_windows_switch(st: &ThreadLocalTray) {
     if pending == -1 {
         return;
     }
-    let want_vi = pending == 1;
+    let attempt = PENDING_SWITCH_ATTEMPTS.load(Ordering::SeqCst);
+    let max_cfg = PENDING_SWITCH_MAX.load(Ordering::SeqCst);
     let external_is_vi = read_external_window_is_vi();
-
-    if external_is_vi == Some(want_vi) {
-        PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
-        ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
-        ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
-        apply_tray_icon(st, false);
-        return;
-    }
-
-    let attempt = PENDING_SWITCH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
-    // If no external window exposes HKL (e.g. bare Desktop Progman or Windows Terminal),
-    // send at most 1 Win+Space tap so we never overshoot or toggle back.
-    let max_attempts = if external_is_vi.is_none() {
-        1
+    let shell_tray_is_vi = if external_is_vi.is_some() {
+        None
     } else {
-        PENDING_SWITCH_MAX.load(Ordering::SeqCst).clamp(1, 4)
+        read_shell_tray_is_vi()
     };
-    if attempt < max_attempts {
-        send_win_space_async();
-        if external_is_vi.is_some() {
-            unsafe {
-                let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, 180, None);
+    let fg = unsafe { GetForegroundWindow() };
+    let gui_hwnd = find_gui_hwnd();
+    let gui_is_fg = gui_hwnd.is_some_and(|gh| gh == fg);
+    let last_hwnd = last_valid_desktop_hwnd();
+    let target_is_gui = matches!((gui_hwnd, last_hwnd), (Some(gh), Some(lh)) if gh == lh);
+    let allow_restore_fg = PENDING_SWITCH_RESTORE_FG.load(Ordering::SeqCst);
+    let win_space_busy = WIN_SPACE_IN_FLIGHT.load(Ordering::SeqCst);
+
+    let outcome = step_pending_windows_switch(
+        VerifySwitchInput {
+            pending,
+            attempt,
+            max_cfg,
+            external_is_vi,
+            shell_tray_is_vi,
+            allow_restore_fg,
+            gui_is_fg,
+            target_is_gui,
+            win_space_busy,
+        },
+        || {
+            // Best-effort restore foreground so Win+Space applies to the user's app
+            if let Some(lh) = last_hwnd {
+                unsafe {
+                    let _ = SetForegroundWindow(lh);
+                }
             }
-        } else {
+        },
+        send_win_space_async,
+        is_session_profile_vietnamese,
+    );
+
+    match outcome {
+        VerifySwitchOutcome::Idle => {}
+        VerifySwitchOutcome::Confirmed { want_vi } => {
             PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
             ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
             ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
             apply_tray_icon(st, false);
         }
-    } else {
-        // Never leave tray icon out of sync with real Windows taskbar state
-        PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
-        let real_vi = external_is_vi.or_else(is_session_profile_vietnamese).unwrap_or(want_vi);
-        ACTIVE_HKL_IS_VI.store(real_vi, Ordering::SeqCst);
-        ACTIVE_VE_IS_VI.store(real_vi, Ordering::SeqCst);
-        apply_tray_icon(st, false);
+        VerifySwitchOutcome::DeferredBusy { delay_ms } => {
+            // Another Win+Space tap is still in flight; do not consume an attempt or clear pending.
+            unsafe {
+                let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, delay_ms, None);
+            }
+        }
+        VerifySwitchOutcome::DispatchedWait { delay_ms } => {
+            PENDING_SWITCH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            // Give Windows 10/11 Win+Space overlay ample time (~350ms) to commit without double-firing
+            unsafe {
+                let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, delay_ms, None);
+            }
+        }
+        VerifySwitchOutcome::DispatchedOptimistic { want_vi } => {
+            PENDING_SWITCH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+            ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
+            ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
+            apply_tray_icon(st, false);
+        }
+        VerifySwitchOutcome::Exhausted { real_vi } => {
+            // Never leave tray icon out of sync with real Windows taskbar state
+            PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+            ACTIVE_HKL_IS_VI.store(real_vi, Ordering::SeqCst);
+            ACTIVE_VE_IS_VI.store(real_vi, Ordering::SeqCst);
+            apply_tray_icon(st, false);
+        }
     }
 }
 
-/// Unified 1-click V <-> E toggle: restores focus to the active desktop window and switches
-/// Windows' actual input language (`VIE` <-> `ENG`) so tray `V`/`E` and taskbar `VIE`/`ENG`
-/// stay 100% synchronized in both directions.
-fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
-    let currently_vi = LAST_SHOWN_IS_VI.load(Ordering::SeqCst);
-    let want_vi = !currently_vi;
-
-    // Ensure `cfg.enabled` is true whenever switching to Vietnamese so a previously disabled
-    // config.json never leaves tray stuck on `E` while Windows taskbar displays `VIE`.
-    if want_vi
-        && let Ok(mut guard) = st.shared_cfg.lock()
-        && !guard.enabled
-    {
-        guard.enabled = true;
-        if guard.save(&st.cfg_path).is_ok()
-            && let Ok(mut mt) = TRAY_CFG_MTIME.lock()
-        {
-            *mt = std::fs::metadata(&st.cfg_path)
-                .and_then(|md| md.modified())
-                .ok();
-        }
-        st.cfg_dirty.store(true, Ordering::SeqCst);
+/// If the user explicitly clicks `E -> V` while focused on an `english_apps` app (e.g. VS Code or
+/// Windows Terminal) or a `Ctrl+Shift+Z`-paused app, persist `app_states[exe] = true` so
+/// `UltiKeyTextService::OnSetFocus(true)` unlocks Vietnamese instead of snapping back to `E`.
+/// Returns `Some(previous_state)` when an entry was written so a double-click can revert cleanly.
+fn unlock_per_app_vietnamese_if_needed(
+    cfg: &AppConfig,
+    exe_lower: &str,
+    app_states_path: &std::path::Path,
+) -> Option<Option<bool>> {
+    if !cfg.remember_app_state {
+        return None;
     }
-
-    let hkls = list_installed_hkls();
-    let target_hkl = pick_target_hkl(&hkls, want_vi);
-
-    if hkls.len() >= 2
-        && let Some(hkl) = target_hkl
+    let is_english_app = cfg.smart_app_switch
+        && cfg
+            .english_apps
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(exe_lower));
+    let prev_state = get_app_state(app_states_path, exe_lower);
+    let remembered_disabled = prev_state == Some(false);
+    let pid_disabled = PER_APP_DISABLED_PID.load(Ordering::SeqCst) != 0;
+    if (is_english_app || remembered_disabled || pid_disabled)
+        && set_app_state(app_states_path, exe_lower, true).is_ok()
     {
-        // Tier 1: Restore foreground to the user's app and request exact HKL switch silently (zero popup)
-        if let Some(last_hwnd) = last_valid_desktop_hwnd() {
-            unsafe {
-                let _ = SetForegroundWindow(last_hwnd);
-            }
-            let _ = post_lang_change_request_to_window(last_hwnd, hkl);
-        }
-        let tray_cls = to_wide_null("Shell_TrayWnd");
-        if let Ok(shell_tray) = unsafe { FindWindowW(PCWSTR(tray_cls.as_ptr()), PCWSTR::null()) }
-            && !shell_tray.0.is_null()
-        {
-            let _ = post_lang_change_request_to_window(shell_tray, hkl);
-        }
-        let _ = activate_tsf_profile_for_session(want_vi, Some(hkl));
-
-        // Optimistically show target icon while Tier 2 verifies real Windows state in 90ms
-        ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
-        ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
-        PENDING_SWITCH_TARGET.store(if want_vi { 1 } else { 0 }, Ordering::SeqCst);
-        PENDING_SWITCH_ATTEMPTS.store(0, Ordering::SeqCst);
-        PENDING_SWITCH_MAX.store((hkls.len().saturating_sub(1) as u32).clamp(1, 4), Ordering::SeqCst);
-        unsafe {
-            let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, 90, None);
-        }
+        Some(prev_state)
     } else {
-        // PC only has a single keyboard layout installed (no ENG layout to switch to):
-        // toggle UltiKey's internal Vietnamese engine directly.
-        if let Ok(mut guard) = st.shared_cfg.lock() {
-            if let Ok(disk) = AppConfig::load_strict(&st.cfg_path) {
-                *guard = disk;
-            }
-            guard.enabled = want_vi;
+        None
+    }
+}
+
+fn restore_app_state_entry(
+    app_states_path: &std::path::Path,
+    exe_lower: &str,
+    prev_state: Option<bool>,
+) {
+    match prev_state {
+        Some(v) => {
+            let _ = set_app_state(app_states_path, exe_lower, v);
+        }
+        None => {
+            let _ = remove_app_state(app_states_path, exe_lower);
+        }
+    }
+}
+
+fn save_cfg_enabled_state(st: &ThreadLocalTray, enabled: bool, reload_disk_first: bool) {
+    if let Ok(mut guard) = st.shared_cfg.lock() {
+        if reload_disk_first && let Ok(disk) = AppConfig::load_strict(&st.cfg_path) {
+            *guard = disk;
+        }
+        if guard.enabled != enabled {
+            guard.enabled = enabled;
             if guard.save(&st.cfg_path).is_ok()
                 && let Ok(mut mt) = TRAY_CFG_MTIME.lock()
             {
@@ -1101,7 +1828,98 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
             }
             st.cfg_dirty.store(true, Ordering::SeqCst);
         }
+    }
+}
+
+/// Unified 1-click V <-> E toggle: runs synchronously inside `WM_LBUTTONUP` (zero 180ms lag,
+/// preserving Windows' tray-click foreground grant), switches Windows' actual TSF input profile
+/// (`VIE - UltiKey` <-> `ENG`) with brief invisible focus handoff, and verifies real external HKL
+/// without bogus `WM_INPUTLANGCHANGEREQUEST` poisoning.
+fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
+    let currently_vi = LAST_SHOWN_IS_VI.load(Ordering::SeqCst);
+    let want_vi = !currently_vi;
+    let was_hkl_vi = ACTIVE_HKL_IS_VI.load(Ordering::SeqCst);
+    let was_ve_vi = ACTIVE_VE_IS_VI.load(Ordering::SeqCst);
+    let was_per_app_disabled_pid = PER_APP_DISABLED_PID.load(Ordering::SeqCst);
+    let was_cfg_enabled = st
+        .shared_cfg
+        .lock()
+        .map(|g| g.enabled)
+        .unwrap_or(true);
+
+    let last_hwnd = last_valid_desktop_hwnd();
+    let mut app_state_undo: Option<(String, Option<bool>)> = None;
+
+    // Ensure `cfg.enabled` is true AND any per-app English pause on `last_hwnd` is lifted when
+    // switching to Vietnamese so refocusing VS Code / Terminal / Notepad never snaps back to `E`.
+    if want_vi {
+        if !was_cfg_enabled {
+            save_cfg_enabled_state(st, true, false);
+        }
+        let cfg_snapshot = st.shared_cfg.lock().ok().map(|g| g.clone());
+        if let (Some(cfg), Some(lh)) = (cfg_snapshot, last_hwnd) {
+            let cls = get_window_class_name(lh);
+            let effective_lh = resolve_effective_input_hwnd(lh, &cls);
+            if let Some(exe) = get_window_process_exe_lower(effective_lh)
+                && let Some(prev_state) =
+                    unlock_per_app_vietnamese_if_needed(&cfg, &exe, &default_app_states_path())
+            {
+                app_state_undo = Some((exe, prev_state));
+            }
+        }
+        PER_APP_DISABLED_PID.store(0, Ordering::SeqCst);
+    }
+
+    let hkls = list_installed_hkls();
+    let target_hkl = pick_target_hkl(&hkls, want_vi);
+    let mut did_switch_windows = false;
+
+    if hkls.len() >= 2
+        && let Some(hkl) = target_hkl
+    {
+        // Fast-path: Windows is ALREADY on VIE and we only lifted a per-app/global pause.
+        if want_vi && read_external_window_is_vi() == Some(true) {
+            PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+            unsafe {
+                let _ = KillTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH);
+            }
+            handoff_foreground_to(st, last_hwnd);
+            ACTIVE_HKL_IS_VI.store(true, Ordering::SeqCst);
+            ACTIVE_VE_IS_VI.store(true, Ordering::SeqCst);
+        } else {
+            // Tier 1: Focused TSF session activation (zero popup, updates taskbar & ctfmon)
+            did_switch_windows = true;
+            let _ = activate_tsf_profile_with_focus(st, want_vi, Some(hkl), last_hwnd);
+
+            ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
+            ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
+            PENDING_SWITCH_TARGET.store(if want_vi { 1 } else { 0 }, Ordering::SeqCst);
+            PENDING_SWITCH_ATTEMPTS.store(0, Ordering::SeqCst);
+            PENDING_SWITCH_MAX
+                .store((hkls.len().saturating_sub(1) as u32).clamp(1, 4), Ordering::SeqCst);
+            PENDING_SWITCH_RESTORE_FG.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, 240, None);
+            }
+        }
+    } else {
+        // PC only has a single keyboard layout installed (no ENG layout to switch to):
+        // toggle UltiKey's internal Vietnamese engine directly.
+        save_cfg_enabled_state(st, want_vi, true);
         ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
+    }
+
+    if let Ok(mut slot) = PRE_CLICK_SNAP.lock() {
+        *slot = Some(PreClickSnapshot {
+            was_vi: currently_vi,
+            was_hkl_vi,
+            was_ve_vi,
+            was_cfg_enabled,
+            was_per_app_disabled_pid,
+            app_state_undo,
+            did_switch_windows,
+            clicked_at_ms: now_epoch_ms(),
+        });
     }
 
     apply_tray_icon(st, false);
@@ -1112,6 +1930,58 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
     };
     let _ = st.tx.send(TrayUiCommand::StatusNote(note.to_string()));
     st.egui_ctx.request_repaint();
+}
+
+/// Revert every side-effect of click #1 (language switch, `cfg.enabled`, `app_states.json`,
+/// per-app PID) if the user immediately completed a double-click to open settings.
+fn revert_recent_single_click_on_dblclk(st: &ThreadLocalTray) {
+    unsafe {
+        let _ = KillTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH);
+    }
+    PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+    PENDING_SWITCH_RESTORE_FG.store(false, Ordering::SeqCst);
+    let snap = PRE_CLICK_SNAP.lock().ok().and_then(|mut g| g.take());
+    let Some(snap) = snap else {
+        return;
+    };
+    let dbl_ms = unsafe { GetDoubleClickTime() }.clamp(250, 1000) as u64;
+    if now_epoch_ms().saturating_sub(snap.clicked_at_ms) > dbl_ms {
+        return;
+    }
+
+    if let Some((exe, prev_state)) = snap.app_state_undo {
+        restore_app_state_entry(&default_app_states_path(), &exe, prev_state);
+    }
+    save_cfg_enabled_state(st, snap.was_cfg_enabled, false);
+    PER_APP_DISABLED_PID.store(snap.was_per_app_disabled_pid, Ordering::SeqCst);
+
+    let hkls = list_installed_hkls();
+    if snap.did_switch_windows
+        && hkls.len() >= 2
+        && let Some(hkl) = pick_target_hkl(&hkls, snap.was_hkl_vi)
+    {
+        let _ = activate_tsf_profile_with_focus(st, snap.was_hkl_vi, Some(hkl), None);
+        ACTIVE_HKL_IS_VI.store(snap.was_hkl_vi, Ordering::SeqCst);
+        ACTIVE_VE_IS_VI.store(snap.was_ve_vi, Ordering::SeqCst);
+        // Arm verification in case Tier 2 (`Win+Space`) already fired on a slower double-click.
+        // Keep `PENDING_SWITCH_RESTORE_FG = false` so verification never steals focus away from
+        // the Settings window that `show_gui_window` opens right after this revert.
+        if read_external_window_is_vi() != Some(snap.was_hkl_vi) {
+            PENDING_SWITCH_TARGET.store(if snap.was_hkl_vi { 1 } else { 0 }, Ordering::SeqCst);
+            PENDING_SWITCH_ATTEMPTS.store(0, Ordering::SeqCst);
+            PENDING_SWITCH_MAX
+                .store((hkls.len().saturating_sub(1) as u32).clamp(1, 4), Ordering::SeqCst);
+            PENDING_SWITCH_RESTORE_FG.store(false, Ordering::SeqCst);
+            unsafe {
+                let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, 240, None);
+            }
+        }
+    } else {
+        ACTIVE_HKL_IS_VI.store(snap.was_hkl_vi, Ordering::SeqCst);
+        ACTIVE_VE_IS_VI.store(snap.was_ve_vi, Ordering::SeqCst);
+    }
+    let _ = snap.was_vi;
+    apply_tray_icon(st, false);
 }
 
 fn apply_tray_icon(st: &ThreadLocalTray, is_add: bool) -> bool {
@@ -1142,7 +2012,7 @@ fn apply_tray_icon(st: &ThreadLocalTray, is_add: bool) -> bool {
     } else if !hkl_vi {
         "E · Windows ENG"
     } else {
-        "E · Tiếng Anh"
+        "E · Tắt theo app (VIE)"
     };
     let tip = format!("UltiKey ({state_tag} · {method_str}) · Click đổi V/E · Đúp mở cài đặt");
 
@@ -1177,6 +2047,7 @@ fn find_gui_hwnd() -> Option<HWND> {
 /// Unhide & focus the eframe GUI window directly via Win32 `ShowWindow` + `SetForegroundWindow`
 /// (bypasses the winit hidden-window repaint stall where `ViewportCommand::Visible(true)` never flushes).
 fn show_gui_window(st: &ThreadLocalTray) {
+    PENDING_SWITCH_RESTORE_FG.store(false, Ordering::SeqCst);
     let _ = st.tx.send(TrayUiCommand::ShowWindow);
     if let Some(gui_hwnd) = find_gui_hwnd() {
         unsafe {
@@ -1268,26 +2139,20 @@ unsafe extern "system" fn tray_wndproc(
         WM_TRAY_ICON => {
             let ev = lparam.0 as u32;
             if ev == WM_RBUTTONUP {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_SINGLE_CLICK);
-                }
                 show_modern_flyout();
             } else if ev == WM_LBUTTONUP {
                 if IGNORE_NEXT_LBUTTONUP.swap(false, Ordering::SeqCst) {
                     return LRESULT(0);
                 }
                 tray_flyout::hide_flyout();
-                // Defer single-click toggle by 180ms so double-click opens settings cleanly with zero flicker
-                unsafe {
-                    let _ = SetTimer(Some(hwnd), TIMER_SINGLE_CLICK, 180, None);
+                if let Some(st) = snapshot_tray() {
+                    toggle_global_ve_from_tray(&st);
                 }
             } else if ev == WM_LBUTTONDBLCLK {
                 IGNORE_NEXT_LBUTTONUP.store(true, Ordering::SeqCst);
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_SINGLE_CLICK);
-                }
                 tray_flyout::hide_flyout();
                 if let Some(st) = snapshot_tray() {
+                    revert_recent_single_click_on_dblclk(&st);
                     show_gui_window(&st);
                 }
             }
@@ -1325,13 +2190,69 @@ unsafe extern "system" fn tray_wndproc(
             }
             LRESULT(0)
         }
+        WM_TRAY_TSF_PROFILE_CHANGED => {
+            let is_vi = wparam.0 != 0;
+            let pending = PENDING_SWITCH_TARGET.load(Ordering::SeqCst);
+            let external_is_vi = if pending != -1 {
+                read_external_window_is_vi()
+            } else {
+                None
+            };
+            match evaluate_tsf_profile_change(pending, is_vi, external_is_vi) {
+                PendingTsfProfileAction::ApplyExternal => {}
+                PendingTsfProfileAction::ConfirmPending => {
+                    PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_VERIFY_SWITCH);
+                    }
+                }
+                PendingTsfProfileAction::KeepWaiting => {
+                    return LRESULT(0);
+                }
+            }
+            ACTIVE_HKL_IS_VI.store(is_vi, Ordering::SeqCst);
+            if !is_vi || !is_per_app_disabled_for_current_fg() {
+                PER_APP_DISABLED_PID.store(0, Ordering::SeqCst);
+                ACTIVE_VE_IS_VI.store(is_vi, Ordering::SeqCst);
+            }
+            if let Some(st) = snapshot_tray() {
+                apply_tray_icon(&st, false);
+            }
+            LRESULT(0)
+        }
         WM_TRAY_VE_STATE => {
             let is_vi = wparam.0 != 0;
-            let user_toggled = lparam.0 != 0;
-            ACTIVE_VE_IS_VI.store(is_vi, Ordering::SeqCst);
-            if is_vi {
-                ACTIVE_HKL_IS_VI.store(true, Ordering::SeqCst);
+            let (user_toggled, sender_pid) = decode_tray_ve_lparam(lparam.0 as usize);
+            let my_pid = unsafe { GetCurrentProcessId() };
+            let (fg_pid, gui_is_fg) = current_non_tray_foreground_pid();
+            let pending = PENDING_SWITCH_TARGET.load(Ordering::SeqCst);
+            if !should_accept_tray_ve_state(
+                user_toggled,
+                sender_pid,
+                my_pid,
+                fg_pid,
+                gui_is_fg,
+                pending,
+            ) {
+                return LRESULT(0);
             }
+            if is_vi {
+                PER_APP_DISABLED_PID.store(0, Ordering::SeqCst);
+                if user_toggled || read_external_window_is_vi() != Some(false) {
+                    ACTIVE_HKL_IS_VI.store(true, Ordering::SeqCst);
+                }
+            } else {
+                let effective_pid = if sender_pid != 0 {
+                    sender_pid
+                } else {
+                    fg_pid
+                };
+                PER_APP_DISABLED_PID.store(effective_pid, Ordering::SeqCst);
+                if user_toggled || read_external_window_is_vi() != Some(false) {
+                    ACTIVE_HKL_IS_VI.store(true, Ordering::SeqCst);
+                }
+            }
+            ACTIVE_VE_IS_VI.store(is_vi, Ordering::SeqCst);
             if let Some(st) = snapshot_tray() {
                 apply_tray_icon(&st, false);
                 if user_toggled {
@@ -1346,14 +2267,7 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_SINGLE_CLICK {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_SINGLE_CLICK);
-                }
-                if let Some(st) = snapshot_tray() {
-                    toggle_global_ve_from_tray(&st);
-                }
-            } else if wparam.0 == TIMER_VERIFY_SWITCH {
+            if wparam.0 == TIMER_VERIFY_SWITCH {
                 if let Some(st) = snapshot_tray() {
                     verify_pending_windows_switch(&st);
                 }
@@ -1403,7 +2317,6 @@ unsafe extern "system" fn tray_wndproc(
                 let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
                 let _ = KillTimer(Some(hwnd), TIMER_CFG_POLL);
                 let _ = KillTimer(Some(hwnd), TIMER_VE_POLL);
-                let _ = KillTimer(Some(hwnd), TIMER_SINGLE_CLICK);
                 let _ = KillTimer(Some(hwnd), TIMER_VERIFY_SWITCH);
             }
             tray_flyout::destroy_flyout();
@@ -1418,6 +2331,9 @@ unsafe extern "system" fn tray_wndproc(
                 };
                 unsafe {
                     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                    if !st.focus_hwnd.0.is_null() {
+                        let _ = DestroyWindow(st.focus_hwnd);
+                    }
                     if let Some(ic) = st.vi_icon {
                         let _ = DestroyIcon(ic);
                     }
@@ -1555,6 +2471,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let st = ThreadLocalTray {
             hwnd: HWND::default(),
+            focus_hwnd: HWND::default(),
             app_icon: None,
             vi_icon: None,
             en_icon: None,
@@ -1681,5 +2598,652 @@ mod tests {
             pump();
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn decode_tray_ve_lparam_handles_legacy_and_pid_encoded_formats() {
+        assert_eq!(decode_tray_ve_lparam(0), (false, 0));
+        assert_eq!(decode_tray_ve_lparam(1), (true, 0));
+
+        let pid: u32 = 18700;
+        let encoded_focus = (pid as usize) << 1;
+        let encoded_toggle = ((pid as usize) << 1) | 1;
+        assert_eq!(decode_tray_ve_lparam(encoded_focus), (false, pid));
+        assert_eq!(decode_tray_ve_lparam(encoded_toggle), (true, pid));
+    }
+
+    #[test]
+    fn win_space_inputs_carry_hardware_scan_codes_and_balanced_keyups() {
+        let seq = build_win_space_inputs();
+        assert_eq!(seq.len(), 4);
+        unsafe {
+            assert_eq!(seq[0].Anonymous.ki.wVk, VK_LWIN);
+            assert!((seq[0].Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0) != 0);
+            assert!((seq[0].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) == 0);
+            assert!(seq[0].Anonymous.ki.wScan != 0, "LWin must carry scan code");
+
+            assert_eq!(seq[1].Anonymous.ki.wVk, VK_SPACE);
+            assert!((seq[1].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) == 0);
+            assert!(seq[1].Anonymous.ki.wScan != 0, "Space must carry scan code");
+
+            assert_eq!(seq[2].Anonymous.ki.wVk, VK_SPACE);
+            assert!((seq[2].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
+
+            assert_eq!(seq[3].Anonymous.ki.wVk, VK_LWIN);
+            assert!((seq[3].Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0) != 0);
+            assert!((seq[3].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
+        }
+    }
+
+    #[test]
+    fn per_app_disable_clears_when_foreground_pid_changes() {
+        ACTIVE_HKL_IS_VI.store(true, Ordering::SeqCst);
+        ACTIVE_VE_IS_VI.store(false, Ordering::SeqCst);
+        PER_APP_DISABLED_PID.store(4242, Ordering::SeqCst);
+
+        // Same PID keeps per-app disable intact
+        assert!(!clear_per_app_disable_if_pid_changed(4242));
+        assert_eq!(PER_APP_DISABLED_PID.load(Ordering::SeqCst), 4242);
+        assert!(!ACTIVE_VE_IS_VI.load(Ordering::SeqCst));
+
+        // Leaving code.exe (4242) for explorer/chrome (9999) clears stale Blue E immediately
+        assert!(clear_per_app_disable_if_pid_changed(9999));
+        assert_eq!(PER_APP_DISABLED_PID.load(Ordering::SeqCst), 0);
+        assert!(ACTIVE_VE_IS_VI.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn per_app_english_override_writes_app_state_true_on_tray_enable() {
+        let tmp_states = std::env::temp_dir().join(format!(
+            "ultikey_tray_app_states_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_states);
+
+        let cfg = AppConfig {
+            smart_app_switch: true,
+            remember_app_state: true,
+            english_apps: vec!["code.exe".to_string(), "windowsterminal.exe".to_string()],
+            ..Default::default()
+        };
+
+        // Clicking tray E -> V while focused on code.exe persists true and returns previous None
+        assert_eq!(
+            unlock_per_app_vietnamese_if_needed(&cfg, "code.exe", &tmp_states),
+            Some(None)
+        );
+        assert_eq!(get_app_state(&tmp_states, "code.exe"), Some(true));
+
+        // Double-click revert removes the freshly created entry cleanly
+        restore_app_state_entry(&tmp_states, "code.exe", None);
+        assert_eq!(get_app_state(&tmp_states, "code.exe"), None);
+
+        // Normal app without prior false state doesn't needlessly create an entry
+        PER_APP_DISABLED_PID.store(0, Ordering::SeqCst);
+        assert_eq!(
+            unlock_per_app_vietnamese_if_needed(&cfg, "notepad.exe", &tmp_states),
+            None
+        );
+        assert_eq!(get_app_state(&tmp_states, "notepad.exe"), None);
+
+        // Normal app previously toggled off via Ctrl+Shift+Z DOES get unlocked to true, and
+        // double-click revert restores its prior Some(false) state cleanly
+        set_app_state(&tmp_states, "notepad.exe", false).unwrap();
+        assert_eq!(
+            unlock_per_app_vietnamese_if_needed(&cfg, "notepad.exe", &tmp_states),
+            Some(Some(false))
+        );
+        assert_eq!(get_app_state(&tmp_states, "notepad.exe"), Some(true));
+        restore_app_state_entry(&tmp_states, "notepad.exe", Some(false));
+        assert_eq!(get_app_state(&tmp_states, "notepad.exe"), Some(false));
+
+        let _ = std::fs::remove_file(&tmp_states);
+    }
+
+    #[test]
+    fn should_accept_tray_ve_state_filters_self_stale_and_pending_notifications() {
+        let my_pid = 18700;
+        let code_pid = 5000;
+        let notepad_pid = 6000;
+
+        // Mid-transition non-user-toggled bounces are rejected; explicit Ctrl+Shift+Z is accepted
+        assert!(!should_accept_tray_ve_state(false, code_pid, my_pid, code_pid, false, 0));
+        assert!(should_accept_tray_ve_state(true, code_pid, my_pid, code_pid, false, 0));
+
+        // Self-notification from UltiKey.exe's own TrayTsfSession/focus_hwnd is rejected unless
+        // UltiKey's Settings GUI window is actually foreground
+        assert!(!should_accept_tray_ve_state(false, my_pid, my_pid, notepad_pid, false, -1));
+        assert!(!should_accept_tray_ve_state(false, my_pid, my_pid, 0, false, -1));
+        assert!(should_accept_tray_ve_state(false, my_pid, my_pid, my_pid, true, -1));
+
+        // Late async notification from a background app (code.exe) after focus moved to notepad.exe is rejected
+        assert!(!should_accept_tray_ve_state(false, code_pid, my_pid, notepad_pid, false, -1));
+
+        // Matching foreground app notification is accepted
+        assert!(should_accept_tray_ve_state(false, code_pid, my_pid, code_pid, false, -1));
+        // Legacy 0-PID notifications remain backwards-compatible when idle
+        assert!(should_accept_tray_ve_state(false, 0, my_pid, notepad_pid, false, -1));
+    }
+
+    #[test]
+    fn bare_desktop_class_separation_and_win_space_guard() {
+        assert!(is_bare_desktop_class("Progman"));
+        assert!(is_bare_desktop_class("WorkerW"));
+        assert!(!is_bare_desktop_class("ApplicationFrameWindow"));
+        assert!(is_desktop_wallpaper_class("ApplicationFrameWindow"));
+        assert!(!is_desktop_wallpaper_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+
+        // Verify WIN_SPACE_IN_FLIGHT blocks concurrent overlap cleanly
+        WIN_SPACE_IN_FLIGHT.store(true, Ordering::SeqCst);
+        assert!(!send_win_space_async());
+        WIN_SPACE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn focus_helper_window_creates_invisible_layered_toolwindow_and_destroys_cleanly() {
+        unsafe {
+            let hmod = GetModuleHandleW(None).unwrap();
+            let hinst: HINSTANCE = hmod.into();
+            let hwnd = create_focus_helper_window(hinst)
+                .expect("focus helper window must be created");
+            assert!(IsWindow(Some(hwnd)).as_bool());
+            assert_eq!(get_window_class_name(hwnd), FOCUS_HELPER_CLASS);
+            assert!(is_tray_or_switcher_class(&get_window_class_name(hwnd)));
+            assert!(get_window_process_exe_lower(hwnd).is_some());
+            assert!(DestroyWindow(hwnd).is_ok());
+        }
+    }
+
+    #[test]
+    fn tsf_session_enumerates_ultikey_tip_advises_sink_and_switches_profiles_cleanly() {
+        use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, TranslateMessage};
+
+        let hkls = list_installed_hkls();
+        let (Some(hkl_en), Some(hkl_vi)) =
+            (pick_target_hkl(&hkls, false), pick_target_hkl(&hkls, true))
+        else {
+            return;
+        };
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let need_uninit = hr.is_ok();
+
+            let cls = to_wide_null("UltiKeyTsfSessionUnitTestClass");
+            let hmod = GetModuleHandleW(None).unwrap();
+            let hinst: HINSTANCE = hmod.into();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wndproc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("TSF test window must be created");
+
+            let session = TrayTsfSession::init(hwnd)
+                .expect("TrayTsfSession must initialize on STA thread");
+            assert_ne!(
+                session.sink_cookie, TF_INVALID_COOKIE,
+                "ITfInputProcessorProfileActivationSink must advise on ITfThreadMgr"
+            );
+
+            // Pump Cicero's async startup messages (takes ~15-25ms on Windows 10) until TSF
+            // finishes loading registered TIP profiles for this thread.
+            let mut msg = MSG::default();
+            let mut vi_prof = session.select_profile(true, Some(hkl_vi));
+            for _ in 0..25 {
+                if vi_prof
+                    .as_ref()
+                    .is_some_and(|p| p.clsid == CLSID_ULTIKEY_TEXT_SERVICE)
+                {
+                    break;
+                }
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                thread::sleep(std::time::Duration::from_millis(10));
+                vi_prof = session.select_profile(true, Some(hkl_vi));
+            }
+
+            let mut orig_prof = TF_INPUTPROCESSORPROFILE::default();
+            let has_orig = session
+                .profile_mgr
+                .GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut orig_prof)
+                .is_ok();
+
+            let vi_prof = vi_prof.expect("Vietnamese profile must be enumerated");
+            assert_eq!(vi_prof.langid, LANGID_VIETNAMESE);
+            // If UltiKey COM CLSID is registered on this machine, select_profile MUST return the
+            // real TSF TIP (type=1), never the legacy HKL (type=2).
+            let ultikey_registered =
+                std::path::Path::new(r"C:\Program Files\UltiKey\ultikey_tsf.dll").exists();
+            if ultikey_registered {
+                assert_eq!(vi_prof.dwProfileType, TF_PROFILETYPE_INPUTPROCESSOR);
+                assert_eq!(vi_prof.clsid, CLSID_ULTIKEY_TEXT_SERVICE);
+                assert_eq!(vi_prof.guidProfile, GUID_ULTIKEY_PROFILE);
+            }
+
+            let en_prof = session
+                .select_profile(false, Some(hkl_en))
+                .expect("English profile must be enumerated");
+            assert_eq!(en_prof.langid, hkl_langid(hkl_en));
+            assert_eq!(en_prof.dwProfileType, TF_PROFILETYPE_KEYBOARDLAYOUT);
+
+            // Drain any queued messages before verifying sink suppression during self-activate
+            while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {}
+
+            // Switch to ENG via session.activate_profile (IN_SELF_ACTIVATE=true must suppress sink)
+            assert!(session.activate_profile(false, Some(hkl_en)));
+            let mut active = TF_INPUTPROCESSORPROFILE::default();
+            session
+                .profile_mgr
+                .GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active)
+                .expect("GetActiveProfile after ENG switch");
+            assert_eq!(active.langid, hkl_langid(hkl_en));
+            assert_eq!(active.dwProfileType, TF_PROFILETYPE_KEYBOARDLAYOUT);
+
+            let mut saw_self_sink_msg = false;
+            while PeekMessageW(&mut msg, Some(hwnd), WM_TRAY_TSF_PROFILE_CHANGED, WM_TRAY_TSF_PROFILE_CHANGED, PM_REMOVE).as_bool() {
+                saw_self_sink_msg = true;
+            }
+            assert!(
+                !saw_self_sink_msg,
+                "IN_SELF_ACTIVATE must suppress self-triggered WM_TRAY_TSF_PROFILE_CHANGED"
+            );
+
+            // External profile activation (IN_SELF_ACTIVATE=false) MUST fire TrayProfileSink!
+            let flags_vi = if vi_prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR {
+                TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE
+            } else {
+                TF_IPPMF_FORSESSION
+            };
+            session
+                .profile_mgr
+                .ActivateProfile(
+                    vi_prof.dwProfileType,
+                    vi_prof.langid,
+                    &vi_prof.clsid,
+                    &vi_prof.guidProfile,
+                    vi_prof.hkl,
+                    flags_vi,
+                )
+                .expect("External ActivateProfile to VIE must succeed");
+            let mut active_vi = TF_INPUTPROCESSORPROFILE::default();
+            session
+                .profile_mgr
+                .GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active_vi)
+                .expect("GetActiveProfile after VIE switch");
+            assert_eq!(active_vi.langid, LANGID_VIETNAMESE);
+            if ultikey_registered {
+                assert_eq!(active_vi.dwProfileType, TF_PROFILETYPE_INPUTPROCESSOR);
+                assert_eq!(active_vi.clsid, CLSID_ULTIKEY_TEXT_SERVICE);
+            }
+
+            let mut saw_ext_vi_msg = false;
+            while PeekMessageW(&mut msg, Some(hwnd), WM_TRAY_TSF_PROFILE_CHANGED, WM_TRAY_TSF_PROFILE_CHANGED, PM_REMOVE).as_bool() {
+                if msg.wParam.0 == 1 {
+                    saw_ext_vi_msg = true;
+                }
+            }
+            assert!(
+                saw_ext_vi_msg,
+                "TrayProfileSink must post WM_TRAY_TSF_PROFILE_CHANGED(1) on external VIE switch"
+            );
+
+            // Restore original profile cleanly
+            if has_orig {
+                let flags = if orig_prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR {
+                    TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE
+                } else {
+                    TF_IPPMF_FORSESSION
+                };
+                let _ = session.profile_mgr.ActivateProfile(
+                    orig_prof.dwProfileType,
+                    orig_prof.langid,
+                    &orig_prof.clsid,
+                    &orig_prof.guidProfile,
+                    orig_prof.hkl,
+                    flags,
+                );
+            }
+            session.shutdown();
+            let _ = DestroyWindow(hwnd);
+            if need_uninit {
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn verify_restore_foreground_policy_protects_settings_window_and_dblclk_revert() {
+        // Double-click revert (`allow_restore_fg = false`) must NEVER steal focus back to the
+        // previous desktop app, regardless of whether Settings is already foreground or opening.
+        assert!(!should_restore_foreground_on_verify(false, false, false));
+        assert!(!should_restore_foreground_on_verify(false, true, false));
+        assert!(!should_restore_foreground_on_verify(false, false, true));
+        assert!(!should_restore_foreground_on_verify(false, true, true));
+
+        // Even on a normal single-click (`allow_restore_fg = true`), if Settings is now foreground
+        // and the saved target is a different window, do NOT bury Settings.
+        assert!(!should_restore_foreground_on_verify(true, true, false));
+        // If Settings itself is the target or Settings is not foreground, restore is allowed.
+        assert!(should_restore_foreground_on_verify(true, true, true));
+        assert!(should_restore_foreground_on_verify(true, false, false));
+        assert!(should_restore_foreground_on_verify(true, false, true));
+
+        // End-to-end step check: double-click revert must NOT invoke `restore_fg` before Win+Space.
+        let mut restored = false;
+        let mut sent = false;
+        let outcome = step_pending_windows_switch(
+            VerifySwitchInput {
+                pending: 1,
+                attempt: 0,
+                max_cfg: 2,
+                external_is_vi: Some(false),
+                shell_tray_is_vi: None,
+                allow_restore_fg: false,
+                gui_is_fg: false,
+                target_is_gui: false,
+                win_space_busy: false,
+            },
+            || restored = true,
+            || {
+                sent = true;
+                true
+            },
+            || Some(false),
+        );
+        assert!(!restored, "double-click revert must not call SetForegroundWindow");
+        assert!(sent, "Win+Space fallback must still be dispatched");
+        assert_eq!(
+            outcome,
+            VerifySwitchOutcome::DispatchedWait {
+                delay_ms: VERIFY_SWITCH_WIN_SPACE_WAIT_MS
+            }
+        );
+
+        // Normal single-click with another desktop app DOES restore foreground before Win+Space.
+        let mut restored_single = false;
+        let outcome_single = step_pending_windows_switch(
+            VerifySwitchInput {
+                pending: 0,
+                attempt: 0,
+                max_cfg: 2,
+                external_is_vi: Some(true),
+                shell_tray_is_vi: None,
+                allow_restore_fg: true,
+                gui_is_fg: false,
+                target_is_gui: false,
+                win_space_busy: false,
+            },
+            || restored_single = true,
+            || true,
+            || Some(true),
+        );
+        assert!(restored_single);
+        assert_eq!(
+            outcome_single,
+            VerifySwitchOutcome::DispatchedWait {
+                delay_ms: VERIFY_SWITCH_WIN_SPACE_WAIT_MS
+            }
+        );
+    }
+
+    #[test]
+    fn tsf_profile_change_requires_external_confirmation_before_canceling_verify_timer() {
+        // Idle (no pending switch): apply external profile notifications immediately.
+        assert_eq!(
+            evaluate_tsf_profile_change(-1, true, None),
+            PendingTsfProfileAction::ApplyExternal
+        );
+        assert_eq!(
+            evaluate_tsf_profile_change(-1, false, Some(true)),
+            PendingTsfProfileAction::ApplyExternal
+        );
+
+        // Pending switch with `external_is_vi == None`: MUST keep waiting (never cancel timer
+        // without external confirmation).
+        assert_eq!(
+            evaluate_tsf_profile_change(1, true, None),
+            PendingTsfProfileAction::KeepWaiting
+        );
+        assert_eq!(
+            evaluate_tsf_profile_change(0, false, None),
+            PendingTsfProfileAction::KeepWaiting
+        );
+
+        // Pending switch with mismatched external or reported side: keep waiting.
+        assert_eq!(
+            evaluate_tsf_profile_change(1, true, Some(false)),
+            PendingTsfProfileAction::KeepWaiting
+        );
+        assert_eq!(
+            evaluate_tsf_profile_change(1, false, Some(true)),
+            PendingTsfProfileAction::KeepWaiting
+        );
+        assert_eq!(
+            evaluate_tsf_profile_change(0, false, Some(true)),
+            PendingTsfProfileAction::KeepWaiting
+        );
+        assert_eq!(
+            evaluate_tsf_profile_change(0, true, Some(false)),
+            PendingTsfProfileAction::KeepWaiting
+        );
+
+        // Pending switch confirmed by matching external HKL (`Some(want_vi)`): cancel timer.
+        assert_eq!(
+            evaluate_tsf_profile_change(1, true, Some(true)),
+            PendingTsfProfileAction::ConfirmPending
+        );
+        assert_eq!(
+            evaluate_tsf_profile_change(0, false, Some(false)),
+            PendingTsfProfileAction::ConfirmPending
+        );
+    }
+
+    #[test]
+    fn verify_switch_defers_without_consuming_attempt_when_win_space_in_flight() {
+        // Case 1: `WIN_SPACE_IN_FLIGHT` is already true -> defer 100ms without calling restore_fg
+        // or send_win_space, even when `external_is_vi` is None.
+        let mut restored = false;
+        let mut send_called = false;
+        let busy_none = step_pending_windows_switch(
+            VerifySwitchInput {
+                pending: 1,
+                attempt: 0,
+                max_cfg: 1,
+                external_is_vi: None,
+                shell_tray_is_vi: None,
+                allow_restore_fg: true,
+                gui_is_fg: false,
+                target_is_gui: false,
+                win_space_busy: true,
+            },
+            || restored = true,
+            || {
+                send_called = true;
+                true
+            },
+            || None,
+        );
+        assert!(!restored);
+        assert!(!send_called);
+        assert_eq!(
+            busy_none,
+            VerifySwitchOutcome::DeferredBusy {
+                delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS
+            }
+        );
+
+        // Case 2: Race where `send_win_space_async()` returns `false` while `external_is_vi.is_none()`
+        // -> must still return `DeferredBusy { delay_ms: 100 }` instead of settling optimistically.
+        let race_none = step_pending_windows_switch(
+            VerifySwitchInput {
+                pending: 0,
+                attempt: 0,
+                max_cfg: 2,
+                external_is_vi: None,
+                shell_tray_is_vi: None,
+                allow_restore_fg: true,
+                gui_is_fg: false,
+                target_is_gui: false,
+                win_space_busy: false,
+            },
+            || {},
+            || false,
+            || None,
+        );
+        assert_eq!(
+            race_none,
+            VerifySwitchOutcome::DeferredBusy {
+                delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS
+            }
+        );
+
+        // Case 3: Race where `send_win_space_async()` returns `false` with `external_is_vi.is_some()`
+        // -> must defer 100ms (not wait 350ms or consume an attempt).
+        let race_some = step_pending_windows_switch(
+            VerifySwitchInput {
+                pending: 1,
+                attempt: 0,
+                max_cfg: 2,
+                external_is_vi: Some(false),
+                shell_tray_is_vi: None,
+                allow_restore_fg: true,
+                gui_is_fg: false,
+                target_is_gui: false,
+                win_space_busy: false,
+            },
+            || {},
+            || false,
+            || Some(false),
+        );
+        assert_eq!(
+            race_some,
+            VerifySwitchOutcome::DeferredBusy {
+                delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS
+            }
+        );
+
+        // Case 4: Once in-flight tap finishes, retry at `attempt = 0` succeeds cleanly.
+        let retry_ok = step_pending_windows_switch(
+            VerifySwitchInput {
+                pending: 0,
+                attempt: 0,
+                max_cfg: 1,
+                external_is_vi: None,
+                shell_tray_is_vi: None,
+                allow_restore_fg: true,
+                gui_is_fg: false,
+                target_is_gui: false,
+                win_space_busy: false,
+            },
+            || {},
+            || true,
+            || None,
+        );
+        assert_eq!(
+            retry_ok,
+            VerifySwitchOutcome::DispatchedOptimistic { want_vi: false }
+        );
+
+        // Case 5: Shell_TrayWnd confirms switch when external_is_vi is None -> Confirmed without Win+Space.
+        let mut send_on_confirm = false;
+        let confirmed = step_pending_windows_switch(
+            VerifySwitchInput {
+                pending: 1,
+                attempt: 0,
+                max_cfg: 2,
+                external_is_vi: None,
+                shell_tray_is_vi: Some(true),
+                allow_restore_fg: true,
+                gui_is_fg: false,
+                target_is_gui: false,
+                win_space_busy: false,
+            },
+            || {},
+            || {
+                send_on_confirm = true;
+                true
+            },
+            || None,
+        );
+        assert!(!send_on_confirm);
+        assert_eq!(confirmed, VerifySwitchOutcome::Confirmed { want_vi: true });
+
+        // Case 6: Exhausted attempts reconcile with observed -> session -> want_vi.
+        assert_eq!(
+            step_pending_windows_switch(
+                VerifySwitchInput {
+                    pending: 1,
+                    attempt: 2,
+                    max_cfg: 2,
+                    external_is_vi: Some(false),
+                    shell_tray_is_vi: None,
+                    allow_restore_fg: true,
+                    gui_is_fg: false,
+                    target_is_gui: false,
+                    win_space_busy: false,
+                },
+                || {},
+                || true,
+                || Some(true),
+            ),
+            VerifySwitchOutcome::Exhausted { real_vi: false }
+        );
+        assert_eq!(
+            step_pending_windows_switch(
+                VerifySwitchInput {
+                    pending: 1,
+                    attempt: 1,
+                    max_cfg: 4,
+                    external_is_vi: None,
+                    shell_tray_is_vi: None,
+                    allow_restore_fg: true,
+                    gui_is_fg: false,
+                    target_is_gui: false,
+                    win_space_busy: false,
+                },
+                || {},
+                || true,
+                || Some(false),
+            ),
+            VerifySwitchOutcome::Exhausted { real_vi: false }
+        );
+        assert_eq!(
+            step_pending_windows_switch(
+                VerifySwitchInput {
+                    pending: -1,
+                    attempt: 0,
+                    max_cfg: 2,
+                    external_is_vi: None,
+                    shell_tray_is_vi: None,
+                    allow_restore_fg: true,
+                    gui_is_fg: false,
+                    target_is_gui: false,
+                    win_space_busy: false,
+                },
+                || {},
+                || true,
+                || None,
+            ),
+            VerifySwitchOutcome::Idle
+        );
     }
 }

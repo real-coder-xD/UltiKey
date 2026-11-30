@@ -16,6 +16,7 @@ use windows::Win32::Foundation::{HGLOBAL, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_BACK,
@@ -92,6 +93,7 @@ fn matches_app_toggle_hotkey(hk: AppToggleHotkey, vk: u16) -> bool {
 }
 
 /// Asynchronously notify `UltiKey.exe`'s tray window of the active app's V/E state (zero blocking).
+/// `lparam` encodes `(sender_pid << 1) | user_toggled` (backwards-compatible with legacy `0`/`1`).
 fn notify_tray_ve_state(vietnamese: bool, user_toggled: bool) {
     let cls_w: Vec<u16> = TRAY_WINDOW_CLASS
         .encode_utf16()
@@ -99,11 +101,13 @@ fn notify_tray_ve_state(vietnamese: bool, user_toggled: bool) {
         .collect();
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR(cls_w.as_ptr()), PCWSTR::null()) {
+            let pid = GetCurrentProcessId() as usize;
+            let lp = ((pid << 1) | usize::from(user_toggled)) as isize;
             let _ = PostMessageW(
                 Some(hwnd),
                 WM_TRAY_VE_STATE,
                 WPARAM(usize::from(vietnamese)),
-                LPARAM(isize::from(user_toggled)),
+                LPARAM(lp),
             );
         }
     }
