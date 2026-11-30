@@ -1,0 +1,7 @@
+[package]
+name = "ultikey-ctl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ultikey-core = { path = "../ultikey-core" }

@@ -1,0 +1,370 @@
+// Rust | crates/ultikey-ctl/src/main.rs | Lightweight CLI to configure UltiKey (zero background daemon)
+
+use std::env;
+use std::process::Command;
+use ultikey_core::app_memory::{
+    clear_app_states, default_app_states_path, load_app_states,
+};
+use ultikey_core::config::{AppConfig, AppToggleHotkey};
+use ultikey_core::diagnostics::{CheckStatus, run_tsf_doctor};
+use ultikey_core::logger::{default_log_path, read_tail_lines};
+use ultikey_core::{InputMethod, ToneStyle};
+
+fn print_help() {
+    println!("UltiKey Control CLI (Zero-Daemon Windows TSF IME)");
+    println!("Config: {}", AppConfig::default_path().display());
+    println!("Log   : {}\n", default_log_path().display());
+    println!("Cac lenh:");
+    println!("  ultikey-ctl status                      Xem cau hinh hien tai");
+    println!("  ultikey-ctl doctor                      Kiem tra suc khoe he thong TSF (x64/x86/COM/Log)");
+    println!("  ultikey-ctl method <telex|simple|vni>   Doi kieu go (Telex / Simple Telex / VNI)");
+    println!("  ultikey-ctl tone <modern|classic>       Doi quy tac bo dau (hoa/hòa)");
+    println!("  ultikey-ctl quicktelex <on|off>         Bat/tat Go nhanh phu am dau (cc->ch, nn->ng...)");
+    println!("  ultikey-ctl hotkeys <on|off>            Bat/tat phim tat toan cuc (Ctrl+Shift+F6..F9)");
+    println!("  ultikey-ctl apphotkey <altz|ctrlaltz|ctrlshiftz|off>  Doi phim bat/tat V/E theo App");
+    println!("  ultikey-ctl esc <on|off>                Bat/tat phim Esc hoan tac tu ve ASCII goc");
+    println!("  ultikey-ctl toggle                      Bat/tat bo go mac dinh");
+    println!("  ultikey-ctl debug <on|off>              Bat/tat ghi Debug Log chi tiet");
+    println!("  ultikey-ctl logs [N]                    Xem N dong cuoi trong ultikey.log (mac dinh 40)");
+    println!("  ultikey-ctl macro add <key> <value>     Them go tat (ho tro \\n, {{clip}}, {{date}}, {{time}}, {{user}})");
+    println!("  ultikey-ctl macro rm <key>              Xoa go tat");
+    println!("  ultikey-ctl macro list                  Liet ke bang go tat");
+    println!("  ultikey-ctl macro <on|off>              Bat/tat toan bo go tat");
+    println!("  ultikey-ctl macro punct <on|off>        Bat/tat bung go tat bang dau cau");
+    println!("  ultikey-ctl macro test <key>            Thu bung gia tri go tat hien tai");
+    println!("  ultikey-ctl macro test-all              Kiem tra bung toan bo macro trong config");
+    println!("  ultikey-ctl app add <exe>               Them app tu tat tieng Viet (vd: Code.exe)");
+    println!("  ultikey-ctl app rm <exe>                Xoa app khoi danh sach tu tat");
+    println!("  ultikey-ctl app memory <list|clear>     Xem hoac xoa bo nho Anh/Viet da hoc theo App (Alt+Z)");
+    println!("  ultikey-ctl open                        Mo file config.json bang Notepad");
+    println!("\nDoi ngon ngu he thong (ENG <-> VIE): Win + Space");
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cfg_path = AppConfig::default_path();
+    let mut cfg = AppConfig::load_or_default(&cfg_path);
+
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        print_help();
+        return;
+    }
+
+    let mut dirty = false;
+
+    match args[0].as_str() {
+        "status" => {
+            println!("=== UltiKey Status ===");
+            println!("  Trang thai       : {}", if cfg.enabled { "BAT" } else { "TAT" });
+            println!("  Kieu go          : {:?}", cfg.method);
+            println!("  Quy tac bo dau   : {:?}", cfg.tone_style);
+            println!("  Quick Telex      : {}", cfg.quick_telex);
+            println!("  Tu khoi phuc Anh : {} (tu dien Anh: {})", cfg.auto_restore_english, cfg.english_dict_override);
+            println!("  Tu tat theo App  : {} ({} apps, {} kieu go rieng)", cfg.smart_app_switch, cfg.english_apps.len(), cfg.app_methods.len());
+            println!(
+                "  Nho V/E theo App : {} ({} apps da hoc · {})",
+                cfg.remember_app_state,
+                load_app_states(&default_app_states_path()).len(),
+                cfg.app_toggle_hotkey.label()
+            );
+            println!("  Esc hoan tac goc : {}", cfg.esc_restore_raw);
+            println!(
+                "  Bang go tat      : {} macros (bat={}, dau cau={})",
+                cfg.macros.len(),
+                cfg.macros_enabled,
+                cfg.macro_on_punctuation
+            );
+            println!(
+                "  Phim tat toan cuc: {} (Ctrl+Shift+F6..F9)",
+                cfg.global_hotkeys
+            );
+            println!("  Debug Log        : {} ({})", cfg.debug_log, default_log_path().display());
+            println!("  File cau hinh    : {}", cfg_path.display());
+            println!("  Doi Anh / Viet   : Win + Space");
+        }
+        "doctor" => {
+            println!("=== UltiKey TSF Health Doctor ===");
+            let checks = run_tsf_doctor();
+            let mut has_err = false;
+            for c in &checks {
+                let tag = match c.status {
+                    CheckStatus::Ok => "[ OK ]",
+                    CheckStatus::Warn => "[WARN]",
+                    CheckStatus::Error => {
+                        has_err = true;
+                        "[ERR ]"
+                    }
+                };
+                println!("  {tag} {:24} : {}", c.name, c.detail);
+            }
+            if has_err {
+                std::process::exit(1);
+            }
+        }
+        "quicktelex" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("on") | Some("1") | Some("true") => {
+                cfg.quick_telex = true;
+                dirty = true;
+                println!("Da BAT Quick Telex (cc->ch, gg->gi, kk->kh, nn->ng, qq->qu, pp->ph, tt->th).");
+            }
+            Some("off") | Some("0") | Some("false") => {
+                cfg.quick_telex = false;
+                dirty = true;
+                println!("Da TAT Quick Telex.");
+            }
+            _ => eprintln!("Dung: ultikey-ctl quicktelex <on|off>"),
+        },
+        "hotkeys" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("on") | Some("1") | Some("true") => {
+                cfg.global_hotkeys = true;
+                dirty = true;
+                println!("Da BAT phim tat toan cuc (Ctrl+Shift+F6..F9).");
+            }
+            Some("off") | Some("0") | Some("false") => {
+                cfg.global_hotkeys = false;
+                dirty = true;
+                println!("Da TAT phim tat toan cuc.");
+            }
+            _ => eprintln!("Dung: ultikey-ctl hotkeys <on|off>"),
+        },
+        "esc" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("on") | Some("1") | Some("true") => {
+                cfg.esc_restore_raw = true;
+                dirty = true;
+                println!("Da BAT phim Esc hoan tac tu dang go ve ASCII goc.");
+            }
+            Some("off") | Some("0") | Some("false") => {
+                cfg.esc_restore_raw = false;
+                dirty = true;
+                println!("Da TAT phim Esc hoan tac tu goc.");
+            }
+            _ => eprintln!("Dung: ultikey-ctl esc <on|off>"),
+        },
+        "debug" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("on") | Some("1") | Some("true") => {
+                cfg.debug_log = true;
+                dirty = true;
+                println!("Da BAT Debug Log chi tiet: {}", default_log_path().display());
+            }
+            Some("off") | Some("0") | Some("false") => {
+                cfg.debug_log = false;
+                dirty = true;
+                println!("Da TAT Debug Log chi tiet (loi va crash van luon tu dong ghi).");
+            }
+            _ => eprintln!("Dung: ultikey-ctl debug <on|off>"),
+        },
+        "logs" => {
+            let n = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(40)
+                .max(1);
+            let path = default_log_path();
+            let lines = read_tail_lines(&path, n);
+            if lines.is_empty() {
+                println!("Chua co log tai {}", path.display());
+            } else {
+                for l in lines {
+                    println!("{l}");
+                }
+            }
+        }
+        "apphotkey" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("altz") | Some("alt+z") => {
+                cfg.app_toggle_hotkey = AppToggleHotkey::AltZ;
+                dirty = true;
+                println!("Da dat phim chuyen V/E theo App: Alt + Z");
+            }
+            Some("ctrlaltz") | Some("ctrl+alt+z") => {
+                cfg.app_toggle_hotkey = AppToggleHotkey::CtrlAltZ;
+                dirty = true;
+                println!("Da dat phim chuyen V/E theo App: Ctrl + Alt + Z");
+            }
+            Some("ctrlshiftz") | Some("ctrl+shift+z") => {
+                cfg.app_toggle_hotkey = AppToggleHotkey::CtrlShiftZ;
+                dirty = true;
+                println!("Da dat phim chuyen V/E theo App: Ctrl + Shift + Z");
+            }
+            Some("off") | Some("none") | Some("disabled") => {
+                cfg.app_toggle_hotkey = AppToggleHotkey::Disabled;
+                dirty = true;
+                println!("Da TAT phim chuyen V/E theo App.");
+            }
+            _ => eprintln!("Dung: ultikey-ctl apphotkey <altz|ctrlaltz|ctrlshiftz|off>"),
+        },
+        "method" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("telex") => {
+                cfg.method = InputMethod::Telex;
+                dirty = true;
+                println!("Da chuyen kieu go sang: Telex");
+            }
+            Some("simple") | Some("simpletelex") | Some("simple-telex") => {
+                cfg.method = InputMethod::SimpleTelex;
+                dirty = true;
+                println!("Da chuyen kieu go sang: Simple Telex (khong bien w don le thanh u)");
+            }
+            Some("vni") => {
+                cfg.method = InputMethod::Vni;
+                dirty = true;
+                println!("Da chuyen kieu go sang: VNI");
+            }
+            _ => eprintln!("Dung: ultikey-ctl method <telex|simple|vni>"),
+        },
+        "tone" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("modern") => {
+                cfg.tone_style = ToneStyle::Modern;
+                dirty = true;
+                println!("Da chuyen quy tac bo dau sang: Modern (hoà, thuý)");
+            }
+            Some("classic") => {
+                cfg.tone_style = ToneStyle::Classic;
+                dirty = true;
+                println!("Da chuyen quy tac bo dau sang: Classic (hòa, thúy)");
+            }
+            _ => eprintln!("Dung: ultikey-ctl tone <modern|classic>"),
+        },
+        "toggle" => {
+            cfg.enabled = !cfg.enabled;
+            dirty = true;
+            println!("Trang thai mac dinh: {}", if cfg.enabled { "BAT" } else { "TAT" });
+        }
+        "macro" => match args.get(1).map(|s| s.as_str()) {
+            Some("list") => {
+                for (k, v) in &cfg.macros {
+                    let display = v.replace("\r\n", "\n").replace('\n', r"\n");
+                    println!("  {k} => {display}");
+                }
+            }
+            Some("add") if args.len() >= 4 => {
+                let key = args[2].clone();
+                let val = args[3..].join(" ");
+                cfg.macros.insert(key.clone(), val.clone());
+                dirty = true;
+                println!("Da them macro: {key} => {val}");
+            }
+            Some("rm") if args.len() >= 3 => {
+                if cfg.macros.remove(&args[2]).is_some() {
+                    dirty = true;
+                    println!("Da xoa macro: {}", args[2]);
+                } else {
+                    println!("Khong tim thay macro: {}", args[2]);
+                }
+            }
+            Some("on") | Some("1") | Some("true") => {
+                cfg.macros_enabled = true;
+                dirty = true;
+                println!("Da BAT tinh nang go tat (Macro v2).");
+            }
+            Some("off") | Some("0") | Some("false") => {
+                cfg.macros_enabled = false;
+                dirty = true;
+                println!("Da TAT tinh nang go tat (Macro v2).");
+            }
+            Some("punct") => match args.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("on") | Some("1") | Some("true") => {
+                    cfg.macro_on_punctuation = true;
+                    dirty = true;
+                    println!("Da BAT bung go tat khi go dau cau.");
+                }
+                Some("off") | Some("0") | Some("false") => {
+                    cfg.macro_on_punctuation = false;
+                    dirty = true;
+                    println!("Da TAT bung go tat bang dau cau (chi bung bang Space/Enter/Tab).");
+                }
+                _ => eprintln!("Dung: ultikey-ctl macro punct <on|off>"),
+            },
+            Some("test") if args.len() >= 3 => match cfg.expand_macro(&args[2]) {
+                Some(expanded) => println!("{expanded}"),
+                None => println!("Khong khop macro (hoac macro dang tat): {}", args[2]),
+            },
+            Some("test-all") => {
+                let mut ok_count = 0usize;
+                let mut fail_count = 0usize;
+                let sample_ctx = ultikey_core::config::MacroContext {
+                    clipboard: Some("https://example.com"),
+                };
+                for key in cfg.macros.keys() {
+                    match cfg.expand_macro_with_context(key, &sample_ctx) {
+                        Some(expanded) => {
+                            ok_count += 1;
+                            let one_line = expanded.replace('\n', " \\n ");
+                            println!("  [ OK ] {key:10} => {one_line}");
+                        }
+                        None => {
+                            fail_count += 1;
+                            println!("  [FAIL] {key:10} => (khong bung)");
+                        }
+                    }
+                }
+                println!("Tong ket: {ok_count} OK, {fail_count} FAIL.");
+                if fail_count > 0 {
+                    std::process::exit(1);
+                }
+            }
+            _ => eprintln!(
+                "Dung: ultikey-ctl macro <list|add <key> <value>|rm <key>|on|off|punct <on|off>|test <key>|test-all>"
+            ),
+        },
+        "app" => match args.get(1).map(|s| s.as_str()) {
+            Some("list") => {
+                for app in &cfg.english_apps {
+                    println!("  {app}");
+                }
+            }
+            Some("add") if args.len() >= 3 => {
+                let exe = args[2].to_ascii_lowercase();
+                if !cfg.english_apps.iter().any(|a| a.eq_ignore_ascii_case(&exe)) {
+                    cfg.english_apps.push(exe.clone());
+                    dirty = true;
+                    println!("Da them app tu dong tieng Anh: {exe}");
+                }
+            }
+            Some("rm") if args.len() >= 3 => {
+                let before = cfg.english_apps.len();
+                cfg.english_apps.retain(|a| !a.eq_ignore_ascii_case(&args[2]));
+                if cfg.english_apps.len() != before {
+                    dirty = true;
+                    println!("Da go app: {}", args[2]);
+                }
+            }
+            Some("memory") => {
+                let p = default_app_states_path();
+                match args.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("list") | None => {
+                        let map = load_app_states(&p);
+                        if map.is_empty() {
+                            println!("Chua co trang thai App nao duoc ghi nho (bam Alt+Z trong app).");
+                        } else {
+                            for (exe, is_vi) in map {
+                                println!("  {exe:24} => {}", if is_vi { "Viet (V)" } else { "Anh (E)" });
+                            }
+                        }
+                    }
+                    Some("clear") => {
+                        if let Err(e) = clear_app_states(&p) {
+                            eprintln!("Loi xoa bo nho App: {e}");
+                            std::process::exit(1);
+                        }
+                        println!("Da xoa toan bo trang thai Anh/Viet da hoc theo App.");
+                    }
+                    _ => eprintln!("Dung: ultikey-ctl app memory <list|clear>"),
+                }
+            }
+            _ => eprintln!("Dung: ultikey-ctl app <list|add <exe>|rm <exe>|memory <list|clear>>"),
+        },
+        "open" => {
+            if !cfg_path.exists() {
+                let _ = cfg.save(&cfg_path);
+            }
+            let _ = Command::new("notepad.exe").arg(&cfg_path).spawn();
+        }
+        _ => print_help(),
+    }
+
+    if dirty
+        && let Err(e) = cfg.save(&cfg_path)
+    {
+        eprintln!("Loi luu {}: {e}", cfg_path.display());
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,93 @@
+# GitHub Actions | .github/workflows/release.yml | Triple-Arch (x64 + x86 + ARM64) CI, Test & Release Pipeline
+name: UltiKey CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with x64, x86, and ARM64 Windows targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc,aarch64-pc-windows-msvc
+
+      - name: Run Clippy lint gate across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full unit, stress, fuzz, and benchmark audit suites
+        run: cargo test --release --workspace -- --nocapture
+
+      - name: Build x64 release binaries (TSF DLL + GUI + CLI)
+        run: cargo build --release --workspace --target x86_64-pc-windows-msvc
+
+      - name: Build x86 (32-bit WoW64) TSF DLL
+        run: cargo build --release -p ultikey-tsf --target i686-pc-windows-msvc
+
+      - name: Build ARM64 (Windows on ARM) TSF DLL
+        run: cargo build --release -p ultikey-tsf --target aarch64-pc-windows-msvc
+
+      - name: Stage payloads, optionally sign payloads, build & sign UltiKeySetup.exe
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "crates/ultikey-setup/payload" -Force | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/ultikey_tsf.dll" "crates/ultikey-setup/payload/ultikey_tsf.dll" -Force
+          Copy-Item "target/i686-pc-windows-msvc/release/ultikey_tsf.dll" "crates/ultikey-setup/payload/ultikey_tsf_x86.dll" -Force
+          Copy-Item "target/x86_64-pc-windows-msvc/release/ultikey-gui.exe" "crates/ultikey-setup/payload/UltiKey.exe" -Force
+          Copy-Item "target/x86_64-pc-windows-msvc/release/ultikey-ctl.exe" "crates/ultikey-setup/payload/ultikey-ctl.exe" -Force
+
+          $pfx = $null
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGN_PFX_BASE64)) {
+            $pfx = Join-Path $env:RUNNER_TEMP "ultikey-sign.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+          }
+          try {
+            if ($pfx) {
+              # Sign inner payloads BEFORE compiling UltiKeySetup.exe so embedded DLLs/EXEs are signed
+              .\scripts\sign-local.ps1 -PfxPath $pfx -PfxPassword $env:SIGN_PFX_PASSWORD -PayloadsOnly
+            }
+            cargo build --release --manifest-path crates/ultikey-setup/Cargo.toml
+            Copy-Item "crates/ultikey-setup/target/release/ultikey-setup.exe" "UltiKeySetup.exe" -Force
+            if ($pfx) {
+              .\scripts\sign-local.ps1 -PfxPath $pfx -PfxPassword $env:SIGN_PFX_PASSWORD
+            }
+          } finally {
+            if ($pfx) { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $files = @(
+            "UltiKeySetup.exe",
+            "target/aarch64-pc-windows-msvc/release/ultikey_tsf.dll"
+          ) | Where-Object { Test-Path $_ }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          $lines | Set-Content -Encoding UTF8 "SHA256SUMS.txt"
+          Get-Content "SHA256SUMS.txt"
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultikey-windows-release
+          path: |
+            UltiKeySetup.exe
+            target/aarch64-pc-windows-msvc/release/ultikey_tsf.dll
+            SHA256SUMS.txt

@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ultikey-core",
+    "crates/ultikey-tsf",
+    "crates/ultikey-ctl",
+    "crates/ultikey-gui",
+]
+exclude = ["crates/ultikey-setup"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+windows = "0.61"
+windows-core = "0.61"

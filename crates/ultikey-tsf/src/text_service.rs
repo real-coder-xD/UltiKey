@@ -1,0 +1,1823 @@
+// Rust | crates/ultikey-tsf/src/text_service.rs | Standalone zero-daemon Windows TSF Vietnamese IME
+
+use crate::edit_session::{CompositionSlot, EditOp, UltiKeyEditSession};
+use crate::guid::GUID_PRESERVEDKEY_ALT_Z;
+use std::cell::RefCell;
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime};
+use ultikey_core::app_memory::{default_app_states_path, get_app_state, set_app_state};
+use ultikey_core::config::{AppConfig, AppToggleHotkey, MacroContext};
+use ultikey_core::logger::{LogLevel, extract_panic_message, log_line};
+use ultikey_core::{InputMethod, TypingEngine};
+use windows::Win32::Foundation::{HGLOBAL, LPARAM, WPARAM};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_BACK,
+    VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT,
+    VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+};
+use windows::Win32::UI::TextServices::{
+    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDocumentMgr,
+    ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor,
+    ITfTextInputProcessor_Impl, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
+    ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+    TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE, TF_MOD_ALT, TF_MOD_CONTROL,
+    TF_MOD_SHIFT, TF_PRESERVEDKEY, TS_SD_READONLY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+use windows_core::{BOOL, ComObjectInterface, Interface, PCWSTR, Result, implement};
+
+const TRAY_WINDOW_CLASS: &str = "UltiKeyModernTrayHiddenClass";
+const WM_TRAY_VE_STATE: u32 = WM_APP + 54;
+
+fn hotkey_to_preserved_key(hk: AppToggleHotkey) -> Option<TF_PRESERVEDKEY> {
+    match hk {
+        AppToggleHotkey::AltZ => Some(TF_PRESERVEDKEY {
+            uVKey: 0x5A,
+            uModifiers: TF_MOD_ALT,
+        }),
+        AppToggleHotkey::CtrlAltZ => Some(TF_PRESERVEDKEY {
+            uVKey: 0x5A,
+            uModifiers: TF_MOD_CONTROL | TF_MOD_ALT,
+        }),
+        AppToggleHotkey::CtrlShiftZ => Some(TF_PRESERVEDKEY {
+            uVKey: 0x5A,
+            uModifiers: TF_MOD_CONTROL | TF_MOD_SHIFT,
+        }),
+        AppToggleHotkey::Disabled => None,
+    }
+}
+
+pub(crate) fn matches_app_toggle_hotkey_with_state(
+    hk: AppToggleHotkey,
+    vk: u16,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> bool {
+    if vk != 0x5A || win {
+        return false;
+    }
+    match hk {
+        AppToggleHotkey::AltZ => alt && !ctrl && !shift,
+        AppToggleHotkey::CtrlAltZ => ctrl && alt && !shift,
+        AppToggleHotkey::CtrlShiftZ => ctrl && shift && !alt,
+        AppToggleHotkey::Disabled => false,
+    }
+}
+
+fn matches_app_toggle_hotkey(hk: AppToggleHotkey, vk: u16) -> bool {
+    if vk != 0x5A || hk == AppToggleHotkey::Disabled {
+        return false;
+    }
+    let (ctrl, alt, shift, win) = unsafe {
+        (
+            (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
+            (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0,
+            (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0,
+            (GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                || (GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0,
+        )
+    };
+    matches_app_toggle_hotkey_with_state(hk, vk, ctrl, alt, shift, win)
+}
+
+/// Asynchronously notify `UltiKey.exe`'s tray window of the active app's V/E state (zero blocking).
+fn notify_tray_ve_state(vietnamese: bool, user_toggled: bool) {
+    let cls_w: Vec<u16> = TRAY_WINDOW_CLASS
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR(cls_w.as_ptr()), PCWSTR::null()) {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_TRAY_VE_STATE,
+                WPARAM(usize::from(vietnamese)),
+                LPARAM(isize::from(user_toggled)),
+            );
+        }
+    }
+}
+
+/// Build balanced `SendInput` events for `VK_LEFT` caret placement, temporarily releasing any
+/// physically held Shift key so `VK_LEFT` never turns into `Shift+Left` text selection.
+pub(crate) fn build_left_arrow_sendinput_events(
+    steps: usize,
+    lshift_down: bool,
+    rshift_down: bool,
+) -> Vec<INPUT> {
+    if steps == 0 {
+        return Vec::new();
+    }
+    let clamped = steps.min(512);
+    let mut inputs = Vec::with_capacity(clamped * 2 + 4);
+    if lshift_down {
+        push_vk_input(&mut inputs, VK_LSHIFT, true);
+    }
+    if rshift_down {
+        push_vk_input(&mut inputs, VK_RSHIFT, true);
+    }
+    for _ in 0..clamped {
+        push_vk_input(&mut inputs, VK_LEFT, false);
+        push_vk_input(&mut inputs, VK_LEFT, true);
+    }
+    if lshift_down {
+        push_vk_input(&mut inputs, VK_LSHIFT, false);
+    }
+    if rshift_down {
+        push_vk_input(&mut inputs, VK_RSHIFT, false);
+    }
+    inputs
+}
+
+fn send_left_arrow_steps(steps: usize) {
+    if steps == 0 {
+        return;
+    }
+    let (lshift_down, rshift_down) = unsafe {
+        (
+            (GetKeyState(VK_LSHIFT.0 as i32) as u16 & 0x8000) != 0,
+            (GetKeyState(VK_RSHIFT.0 as i32) as u16 & 0x8000) != 0,
+        )
+    };
+    let inputs = build_left_arrow_sendinput_events(steps, lshift_down, rshift_down);
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn detect_host_exe_lower() -> Option<String> {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+    if len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len]);
+    let basename = full.rsplit(['\\', '/']).next()?;
+    Some(basename.to_ascii_lowercase())
+}
+
+/// Read UTF-16 text from the Windows clipboard safely (only invoked when a matched macro uses `{clip}`).
+fn read_clipboard_text_utf16() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CODE_UNITS: usize = 4096;
+
+    let mut opened = false;
+    for attempt in 0..2 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if !opened {
+        return None;
+    }
+
+    unsafe {
+        let result = (|| -> Option<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            if handle.0.is_null() {
+                return None;
+            }
+            let hglobal = HGLOBAL(handle.0);
+            let byte_len = GlobalSize(hglobal);
+            if byte_len < 2 {
+                return None;
+            }
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_units = (byte_len / 2).min(MAX_CODE_UNITS);
+            let slice = std::slice::from_raw_parts(ptr, max_units);
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let text = String::from_utf16_lossy(&slice[..end]);
+            let _ = GlobalUnlock(hglobal);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Expand macro lazily and return `(clean_text, left_arrow_steps, used_cursor_marker)`.
+/// Uses `expand_macro_with_cursor` so literal `"{cursor}"` inside `{clip}` is never stripped.
+fn expand_macro_lazy(cfg: &AppConfig, candidate: &str) -> Option<(String, usize, bool)> {
+    if !cfg.macros_enabled {
+        return None;
+    }
+    let has_cursor = cfg.macro_has_cursor(candidate);
+    let (expanded, left_steps) = if cfg.macro_uses_clipboard(candidate) {
+        let clip = read_clipboard_text_utf16();
+        let ctx = MacroContext {
+            clipboard: clip.as_deref(),
+        };
+        cfg.expand_macro_with_cursor(candidate, &ctx)?
+    } else {
+        cfg.expand_macro_with_cursor(candidate, &MacroContext::default())?
+    };
+    Some((
+        expanded.replace("\r\n", "\n").replace('\r', "\n"),
+        left_steps,
+        has_cursor,
+    ))
+}
+
+fn push_vk_input(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY, key_up: bool) {
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+    let flags = if key_up {
+        KEYEVENTF_KEYUP
+    } else {
+        KEYBD_EVENT_FLAGS(0)
+    };
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+}
+
+fn push_unicode_input(inputs: &mut Vec<INPUT>, unit: u16) {
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+}
+
+/// Build an atomic `SendInput` batch for multi-line macros:
+/// - Characters are sent as `KEYEVENTF_UNICODE` (bypassing `VK` decoding cleanly with zero recursion).
+/// - Every `\n` is sent as `Shift + Enter` so web/Electron/Lexical/Discord/Slack/Zalo chat inputs
+///   insert a real line break without submitting the form, while Notepad & Word also insert a clean line break.
+pub(crate) fn build_multiline_sendinput_events(text: &str) -> Vec<INPUT> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut inputs = Vec::with_capacity(normalized.len() * 2 + 16);
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            push_vk_input(&mut inputs, VK_LSHIFT, false);
+            push_vk_input(&mut inputs, VK_RETURN, false);
+            push_vk_input(&mut inputs, VK_RETURN, true);
+            push_vk_input(&mut inputs, VK_LSHIFT, true);
+        }
+        for unit in line.encode_utf16() {
+            push_unicode_input(&mut inputs, unit);
+        }
+    }
+    inputs
+}
+
+fn send_multiline_via_sendinput(text: &str) -> bool {
+    let inputs = build_multiline_sendinput_events(text);
+    if inputs.is_empty() {
+        return true;
+    }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent == inputs.len() as u32
+}
+
+/// Standalone modifier key-downs that must NEVER prematurely commit an active composition
+/// (e.g., pressing `Shift` mid-word while typing `UltiKey` or `Việt`).
+#[inline]
+fn is_standalone_modifier_vk(vk: u16) -> bool {
+    vk == VK_SHIFT.0
+        || vk == VK_LSHIFT.0
+        || vk == VK_RSHIFT.0
+        || vk == VK_CONTROL.0
+        || vk == VK_LCONTROL.0
+        || vk == VK_RCONTROL.0
+        || vk == VK_MENU.0
+        || vk == VK_LMENU.0
+        || vk == VK_RMENU.0
+        || vk == VK_LWIN.0
+        || vk == VK_RWIN.0
+        || vk == VK_CAPITAL.0
+}
+
+/// Keys remapped by Windows legacy Vietnamese layout `KBDVNTC.DLL` (`0x042A`):
+/// top row `0..9`, `-`, `=`, `[`, `]` (which would otherwise output `ăâêộ̀̉̃́đ₫ươ`).
+#[inline]
+fn is_kbdvntc_remapped_vk(vk: u16) -> bool {
+    (0x30..=0x39).contains(&vk)
+        || vk == VK_OEM_MINUS.0
+        || vk == VK_OEM_PLUS.0
+        || vk == VK_OEM_4.0
+        || vk == VK_OEM_6.0
+}
+
+/// Pure deterministic US-QWERTY virtual-key decoder (independent of active Windows keyboard layout
+/// and immune to `KBDVNTC.DLL` dead-key / number-row remapping).
+pub(crate) fn vk_to_us_qwerty_with_state(vk: u16, shift: bool, caps: bool) -> Option<char> {
+    if (0x41..=0x5A).contains(&vk) {
+        let base = (vk as u8) as char; // 'A'..='Z'
+        return Some(if shift ^ caps {
+            base
+        } else {
+            base.to_ascii_lowercase()
+        });
+    }
+
+    if (0x30..=0x39).contains(&vk) {
+        const UNSHIFTED: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+        const SHIFTED: [char; 10] = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
+        let idx = (vk - 0x30) as usize;
+        return Some(if shift { SHIFTED[idx] } else { UNSHIFTED[idx] });
+    }
+
+    let pair = match vk {
+        x if x == VK_OEM_MINUS.0 => ('-', '_'),
+        x if x == VK_OEM_PLUS.0 => ('=', '+'),
+        x if x == VK_OEM_4.0 => ('[', '{'),
+        x if x == VK_OEM_6.0 => (']', '}'),
+        x if x == VK_OEM_5.0 => ('\\', '|'),
+        x if x == VK_OEM_1.0 => (';', ':'),
+        x if x == VK_OEM_7.0 => ('\'', '"'),
+        x if x == VK_OEM_COMMA.0 => (',', '<'),
+        x if x == VK_OEM_PERIOD.0 => ('.', '>'),
+        x if x == VK_OEM_2.0 => ('/', '?'),
+        x if x == VK_OEM_3.0 => ('`', '~'),
+        _ => return None,
+    };
+
+    Some(if shift { pair.1 } else { pair.0 })
+}
+
+fn vk_to_us_qwerty(vk: u16) -> Option<char> {
+    let (shift, caps) = unsafe {
+        let s = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+        let c = (GetKeyState(VK_CAPITAL.0 as i32) as u16 & 0x0001) != 0;
+        (s, c)
+    };
+    vk_to_us_qwerty_with_state(vk, shift, caps)
+}
+
+struct ServiceState {
+    thread_mgr: Option<ITfThreadMgr>,
+    client_id: u32,
+    thread_mgr_sink_cookie: u32,
+    active_preserved_key: Option<TF_PRESERVEDKEY>,
+    slot: Rc<RefCell<CompositionSlot>>,
+    app_cfg: AppConfig,
+    cfg_path: PathBuf,
+    cfg_mtime: Option<SystemTime>,
+    app_states_path: PathBuf,
+    app_states_mtime: Option<SystemTime>,
+    remembered_enabled: Option<bool>,
+    last_cfg_check: Instant,
+    last_toggle_at: Option<Instant>,
+    host_exe: Option<String>,
+    engine: TypingEngine,
+    /// Active macro buffer (for keys starting with `;` such as `;vn`, `;tv`).
+    macro_buf: String,
+}
+
+impl ServiceState {
+    fn compute_engine_config(&self) -> ultikey_core::EngineConfig {
+        let mut eng_cfg = self.app_cfg.to_engine_config(self.host_exe.as_deref());
+        if self.app_cfg.remember_app_state
+            && let Some(mem) = self.remembered_enabled
+        {
+            eng_cfg.enabled = self.app_cfg.enabled && mem;
+        }
+        eng_cfg
+    }
+}
+
+impl Default for ServiceState {
+    fn default() -> Self {
+        let cfg_path = AppConfig::default_path();
+        let app_cfg = AppConfig::load_or_default(&cfg_path);
+        let cfg_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+        let app_states_path = default_app_states_path();
+        let app_states_mtime = fs::metadata(&app_states_path)
+            .and_then(|m| m.modified())
+            .ok();
+        let host_exe = detect_host_exe_lower();
+        let remembered_enabled = if app_cfg.remember_app_state {
+            host_exe
+                .as_deref()
+                .and_then(|exe| get_app_state(&app_states_path, exe))
+        } else {
+            None
+        };
+        let mut st = Self {
+            thread_mgr: None,
+            client_id: 0,
+            thread_mgr_sink_cookie: TF_INVALID_COOKIE,
+            active_preserved_key: None,
+            slot: Rc::new(RefCell::new(CompositionSlot { composition: None })),
+            app_cfg,
+            cfg_path,
+            cfg_mtime,
+            app_states_path,
+            app_states_mtime,
+            remembered_enabled,
+            last_cfg_check: Instant::now(),
+            last_toggle_at: None,
+            host_exe,
+            engine: TypingEngine::new(ultikey_core::EngineConfig::default()),
+            macro_buf: String::new(),
+        };
+        st.engine.config = st.compute_engine_config();
+        st
+    }
+}
+
+#[implement(
+    ITfTextInputProcessorEx,
+    ITfTextInputProcessor,
+    ITfThreadMgrEventSink,
+    ITfKeyEventSink,
+    ITfCompositionSink
+)]
+pub struct UltiKeyTextService {
+    state: RefCell<ServiceState>,
+}
+
+impl UltiKeyTextService {
+    pub fn new() -> Self {
+        crate::dll_add_ref();
+        Self {
+            state: RefCell::new(ServiceState::default()),
+        }
+    }
+
+    fn sync_preserved_key_locked(st: &mut ServiceState) {
+        let desired = hotkey_to_preserved_key(st.app_cfg.app_toggle_hotkey);
+        let same = match (st.active_preserved_key, desired) {
+            (Some(a), Some(b)) => a.uVKey == b.uVKey && a.uModifiers == b.uModifiers,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        let Some(tm) = st.thread_mgr.clone() else {
+            return;
+        };
+        let Ok(key_mgr) = tm.cast::<ITfKeystrokeMgr>() else {
+            return;
+        };
+        if let Some(old_pk) = st.active_preserved_key.take() {
+            unsafe {
+                let _ = key_mgr.UnpreserveKey(&GUID_PRESERVEDKEY_ALT_Z, &old_pk);
+            }
+        }
+        if let Some(new_pk) = desired {
+            let desc_w: Vec<u16> = format!(
+                "UltiKey {} Toggle",
+                st.app_cfg.app_toggle_hotkey.label()
+            )
+            .encode_utf16()
+            .collect();
+            let ok = unsafe {
+                key_mgr
+                    .PreserveKey(st.client_id, &GUID_PRESERVEDKEY_ALT_Z, &new_pk, &desc_w)
+                    .is_ok()
+            };
+            if ok {
+                st.active_preserved_key = Some(new_pk);
+            }
+        }
+    }
+
+    fn reload_config_if_changed(&self) {
+        let should_check = self.state.borrow().last_cfg_check.elapsed() >= Duration::from_millis(100);
+        if !should_check {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        st.last_cfg_check = Instant::now();
+        let mut dirty = false;
+
+        let new_mtime = fs::metadata(&st.cfg_path).and_then(|m| m.modified()).ok();
+        let mut cfg_reloaded = false;
+        if new_mtime != st.cfg_mtime {
+            // Use load_strict so a momentary mid-write read error never overwrites valid live config
+            // with defaults or pins a stale mtime; retry cleanly on the next 100ms tick.
+            if let Ok(loaded) = AppConfig::load_strict(&st.cfg_path) {
+                st.cfg_mtime = new_mtime;
+                st.app_cfg = loaded;
+                cfg_reloaded = true;
+                dirty = true;
+            }
+        }
+
+        let new_app_mtime = fs::metadata(&st.app_states_path)
+            .and_then(|m| m.modified())
+            .ok();
+        if new_app_mtime != st.app_states_mtime || cfg_reloaded {
+            st.app_states_mtime = new_app_mtime;
+            st.remembered_enabled = if st.app_cfg.remember_app_state {
+                st.host_exe
+                    .as_deref()
+                    .and_then(|exe| get_app_state(&st.app_states_path, exe))
+            } else {
+                None
+            };
+            dirty = true;
+        }
+
+        if dirty {
+            if !st.app_cfg.remember_app_state {
+                st.remembered_enabled = None;
+            }
+            let eng_cfg = st.compute_engine_config();
+            st.engine.config = eng_cfg;
+            Self::sync_preserved_key_locked(&mut st);
+            if st.app_cfg.debug_log {
+                log_line(
+                    LogLevel::Debug,
+                    "ultikey-tsf",
+                    st.host_exe.as_deref(),
+                    &format!(
+                        "Reloaded config: method={:?} tone={:?} enabled={} remembered={:?} hotkey={:?}",
+                        st.engine.config.method,
+                        st.engine.config.tone_style,
+                        st.engine.config.enabled,
+                        st.remembered_enabled,
+                        st.app_cfg.app_toggle_hotkey
+                    ),
+                );
+            }
+        }
+    }
+
+    fn can_rehydrate_key(&self, ch: char) -> bool {
+        let st = self.state.borrow();
+        if ch.is_ascii_alphabetic() {
+            return true;
+        }
+        st.engine.config.method == InputMethod::Vni && ch.is_ascii_digit()
+    }
+}
+
+impl Drop for UltiKeyTextService {
+    fn drop(&mut self) {
+        crate::dll_release();
+    }
+}
+
+impl UltiKeyTextService {
+
+    fn is_modifier_down() -> bool {
+        unsafe {
+            (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                || (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                || (GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                || (GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+        }
+    }
+
+    fn is_word_key(&self, ch: char) -> bool {
+        let st = self.state.borrow();
+        if !st.macro_buf.is_empty() {
+            return ch.is_ascii_alphanumeric() || ch == '_' || ch == '-';
+        }
+        if st.engine.is_empty()
+            && st.app_cfg.has_macro_prefix(ch)
+            && (ch == ';' || !st.engine.is_code_passthrough())
+        {
+            return true;
+        }
+        if ch.is_ascii_alphabetic() {
+            return true;
+        }
+        if st.engine.config.method == InputMethod::Telex
+            && st.engine.config.bracket_shortcuts
+            && matches!(ch, '[' | ']' | '{' | '}')
+        {
+            return true;
+        }
+        // In VNI mode, digits 0..9 act as tone/diacritic keys ONLY when already composing a word
+        if st.engine.config.method == InputMethod::Vni && !st.engine.is_empty() && ch.is_ascii_digit() {
+            return true;
+        }
+        false
+    }
+}
+
+impl UltiKeyTextService_Impl {
+    fn run_edit(
+        &self,
+        context: &ITfContext,
+        flags: TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+        op: EditOp,
+    ) -> Result<()> {
+        let (client_id, slot, host_exe, debug) = {
+            let st = self.state.borrow();
+            (
+                st.client_id,
+                st.slot.clone(),
+                st.host_exe.clone(),
+                st.app_cfg.debug_log,
+            )
+        };
+        let op_name = match &op {
+            EditOp::UpdateComposition { .. } => "UpdateComposition",
+            EditOp::CommitAndEnd { .. } => "CommitAndEnd",
+            EditOp::InsertDirect { .. } => "InsertDirect",
+            EditOp::CancelComposition => "CancelComposition",
+            EditOp::ReadSurroundingWord { .. } => "ReadSurroundingWord",
+            EditOp::ReplacePrevAndStartComposition { .. } => "ReplacePrevAndStartComposition",
+        };
+        let sink: ITfCompositionSink =
+            ComObjectInterface::<ITfCompositionSink>::as_interface_ref(self).to_owned();
+        let session = UltiKeyEditSession::create(context.clone(), sink, slot, op);
+        let res = unsafe { context.RequestEditSession(client_id, &session, flags) }
+            .and_then(|hr| hr.ok());
+        if let Err(ref e) = res {
+            log_line(
+                LogLevel::Error,
+                "ultikey-tsf",
+                host_exe.as_deref(),
+                &format!("RequestEditSession({op_name}) failed: {e}"),
+            );
+        } else if debug {
+            log_line(
+                LogLevel::Debug,
+                "ultikey-tsf",
+                host_exe.as_deref(),
+                &format!("RequestEditSession({op_name}) ok"),
+            );
+        }
+        res
+    }
+
+    fn is_context_writable(&self, context: &ITfContext) -> bool {
+        match unsafe { context.GetStatus() } {
+            Ok(status) => (status.dwDynamicFlags & TS_SD_READONLY) == 0,
+            Err(_) => true,
+        }
+    }
+
+    fn is_composing(&self) -> bool {
+        let st = self.state.borrow();
+        !st.engine.is_empty() || !st.macro_buf.is_empty()
+    }
+
+    fn pending_macro_is_multiline(&self) -> bool {
+        let st = self.state.borrow();
+        if !st.app_cfg.macros_enabled {
+            return false;
+        }
+        if !st.macro_buf.is_empty() {
+            return st.app_cfg.macro_is_multiline(&st.macro_buf);
+        }
+        if !st.engine.is_empty() {
+            let cur = st.engine.current_text();
+            let raw = st.engine.raw_string();
+            return st.app_cfg.macro_is_multiline(&cur)
+                || (!raw.is_empty() && raw != cur && st.app_cfg.macro_is_multiline(&raw));
+        }
+        false
+    }
+
+    fn pending_macro_has_cursor(&self) -> bool {
+        let st = self.state.borrow();
+        if !st.app_cfg.macros_enabled {
+            return false;
+        }
+        if !st.macro_buf.is_empty() {
+            return st.app_cfg.macro_has_cursor(&st.macro_buf);
+        }
+        if !st.engine.is_empty() {
+            let cur = st.engine.current_text();
+            let raw = st.engine.raw_string();
+            return st.app_cfg.macro_has_cursor(&cur)
+                || (!raw.is_empty() && raw != cur && st.app_cfg.macro_has_cursor(&raw));
+        }
+        false
+    }
+
+    fn should_eat_key(&self, context: Option<&ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> bool {
+        self.reload_config_if_changed();
+
+        let vk = wparam.0 as u16;
+        // Direct fallback for hosts (Chromium/Electron/custom Win32) that route modifier chords
+        // through TestKeyDown/KeyDown instead of ITfKeystrokeMgr::PreserveKey -> OnPreservedKey.
+        let toggle_hk = self.state.borrow().app_cfg.app_toggle_hotkey;
+        if matches_app_toggle_hotkey(toggle_hk, vk) {
+            return true;
+        }
+
+        if UltiKeyTextService::is_modifier_down() {
+            return false;
+        }
+
+        if let Some(ctx) = context
+            && !self.is_context_writable(ctx)
+        {
+            return false;
+        }
+
+        let (enabled, composing, can_esc_restore) = {
+            let st = self.state.borrow();
+            let comp = !st.engine.is_empty() || !st.macro_buf.is_empty();
+            let esc_ok = st.app_cfg.esc_restore_raw
+                && st.macro_buf.is_empty()
+                && st.engine.has_transformation();
+            (st.engine.config.enabled, comp, esc_ok)
+        };
+
+        // Always shield `0..9`, `-`, `=`, `[`, `]` (and shifted symbols) from legacy KBDVNTC `ăâêô` remapping
+        if is_kbdvntc_remapped_vk(vk) {
+            return true;
+        }
+
+        if !enabled {
+            return false;
+        }
+
+        if vk == VK_ESCAPE.0 && composing && can_esc_restore {
+            return true;
+        }
+
+        if vk == VK_BACK.0 || vk == VK_SPACE.0 {
+            return composing;
+        }
+
+        // Eat Enter & Tab for multi-line or `{cursor}` macros so the trigger key never leaks into
+        // the expanded snippet, submits a chat form, or jumps focus before `SendInput` finishes.
+        if composing
+            && (vk == VK_RETURN.0 || vk == VK_TAB.0)
+            && (self.pending_macro_is_multiline() || self.pending_macro_has_cursor())
+        {
+            return true;
+        }
+
+        if let Some(ch) = vk_to_us_qwerty(vk) {
+            if self.is_word_key(ch) {
+                return true;
+            }
+            // Eat printable punctuation while composing so `test.`, `data,`, `password:`, `;vn.`
+            // atomically finalize/restore/expand and append the punctuation in one CommitAndEnd edit.
+            if composing {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn finalize_buffer_with_boundary(
+        &self,
+        boundary: Option<char>,
+        allow_macro: bool,
+    ) -> (String, usize, bool) {
+        let mut st = self.state.borrow_mut();
+        if !st.macro_buf.is_empty() {
+            let raw = std::mem::take(&mut st.macro_buf);
+            st.engine.reset_all();
+            if allow_macro
+                && let Some(expanded) = expand_macro_lazy(&st.app_cfg, &raw)
+            {
+                return expanded;
+            }
+            return (raw, 0, false);
+        }
+        let raw_before_commit = st.engine.raw_string();
+        let committed = match boundary {
+            Some(b) => st.engine.commit_with_boundary(b),
+            None => {
+                let s = st.engine.commit();
+                st.engine.reset_all();
+                s
+            }
+        };
+        if allow_macro {
+            if let Some(expanded) = expand_macro_lazy(&st.app_cfg, &committed) {
+                return expanded;
+            }
+            // Also check raw ASCII keystrokes so UniKey macros containing Telex triggers
+            // (e.g. `tw:trung ương`, `dd:đại diện`, `as:as soon as`) expand reliably.
+            if !raw_before_commit.is_empty()
+                && raw_before_commit != committed
+                && let Some(expanded) = expand_macro_lazy(&st.app_cfg, &raw_before_commit)
+            {
+                return expanded;
+            }
+        }
+        (committed, 0, false)
+    }
+
+    /// Commit finalized text cleanly across all Windows hosts:
+    /// - Single-line text uses pure atomic TSF `CommitAndEnd`.
+    /// - Multi-line text (`\n`) cleanly cancels the TSF composition first (eliminating CRLF/ACP desync
+    ///   and rich-text `contenteditable`/Lexical rejection), then emits UTF-16 `KEYEVENTF_UNICODE` +
+    ///   `Shift+Enter` line breaks via `SendInput`, with automatic pure-TSF fallback in strict sandboxes.
+    fn commit_text_cleanly(&self, context: &ITfContext, clean_text: String, left_steps: usize) {
+        if !clean_text.contains('\n') {
+            let _ = self.run_edit(
+                context,
+                TF_ES_SYNC | TF_ES_READWRITE,
+                EditOp::CommitAndEnd {
+                    final_text: clean_text,
+                },
+            );
+            send_left_arrow_steps(left_steps);
+            return;
+        }
+
+        let (debug, host_exe) = {
+            let st = self.state.borrow();
+            (st.app_cfg.debug_log, st.host_exe.clone())
+        };
+        if debug {
+            log_line(
+                LogLevel::Debug,
+                "ultikey-tsf",
+                host_exe.as_deref(),
+                &format!(
+                    "Committing multiline macro ({} lines, {} chars, left_steps={left_steps})",
+                    clean_text.lines().count(),
+                    clean_text.chars().count()
+                ),
+            );
+        }
+
+        let _ = self.run_edit(
+            context,
+            TF_ES_SYNC | TF_ES_READWRITE,
+            EditOp::CancelComposition,
+        );
+
+        if !send_multiline_via_sendinput(&clean_text) {
+            let crlf = clean_text.replace("\r\n", "\n").replace('\n', "\r\n");
+            let _ = self.run_edit(
+                context,
+                TF_ES_SYNC | TF_ES_READWRITE,
+                EditOp::InsertDirect { text: crlf },
+            );
+        }
+        send_left_arrow_steps(left_steps);
+    }
+
+    fn commit_if_composing(&self, context: &ITfContext, allow_macro: bool) {
+        if !self.is_composing() {
+            return;
+        }
+        let (final_text, left_steps, _) = self.finalize_buffer_with_boundary(None, allow_macro);
+        self.commit_text_cleanly(context, final_text, left_steps);
+    }
+
+    fn toggle_per_app_language(&self, context: Option<&ITfContext>) {
+        // Debounce 200ms so hosts that fire BOTH OnPreservedKey and OnKeyDown never double-toggle.
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(prev) = st.last_toggle_at
+                && prev.elapsed() < Duration::from_millis(200)
+            {
+                return;
+            }
+            st.last_toggle_at = Some(Instant::now());
+        }
+        if let Some(ctx) = context {
+            self.commit_if_composing(ctx, false);
+        }
+        let next_enabled = {
+            let mut st = self.state.borrow_mut();
+            if !st.app_cfg.enabled {
+                st.engine.config.enabled = false;
+                st.engine.reset_all();
+                st.macro_buf.clear();
+                return;
+            }
+            let next_enabled = !st.engine.config.enabled;
+            st.engine.config.enabled = next_enabled;
+            st.engine.reset_all();
+            st.macro_buf.clear();
+            if st.app_cfg.remember_app_state {
+                st.remembered_enabled = Some(next_enabled);
+                if let Some(exe) = st.host_exe.clone() {
+                    let _ = set_app_state(&st.app_states_path, &exe, next_enabled);
+                    st.app_states_mtime = fs::metadata(&st.app_states_path)
+                        .and_then(|m| m.modified())
+                        .ok();
+                }
+            }
+            if st.app_cfg.debug_log {
+                log_line(
+                    LogLevel::Info,
+                    "ultikey-tsf",
+                    st.host_exe.as_deref(),
+                    &format!(
+                        "{} per-app toggle -> enabled={next_enabled} (remember={})",
+                        st.app_cfg.app_toggle_hotkey.label(),
+                        st.app_cfg.remember_app_state
+                    ),
+                );
+            }
+            next_enabled
+        };
+        notify_tray_ve_state(next_enabled, true);
+    }
+
+    fn handle_key_down(&self, context: &ITfContext, wparam: WPARAM, _lparam: LPARAM) -> bool {
+        self.reload_config_if_changed();
+
+        let vk = wparam.0 as u16;
+        let toggle_hk = self.state.borrow().app_cfg.app_toggle_hotkey;
+        if matches_app_toggle_hotkey(toggle_hk, vk) {
+            self.toggle_per_app_language(Some(context));
+            return true;
+        }
+
+        if UltiKeyTextService::is_modifier_down() {
+            self.commit_if_composing(context, false);
+            return false;
+        }
+
+        if !self.is_context_writable(context) {
+            return false;
+        }
+
+        let enabled = self.state.borrow().engine.config.enabled;
+
+        // English mode: only intercept KBDVNTC-remapped keys (`0..9`, `-`, `=`, `[`, `]`) to guarantee clean US ASCII
+        if !enabled {
+            if is_kbdvntc_remapped_vk(vk)
+                && let Some(ch) = vk_to_us_qwerty(vk)
+            {
+                return self
+                    .run_edit(
+                        context,
+                        TF_ES_SYNC | TF_ES_READWRITE,
+                        EditOp::InsertDirect {
+                            text: ch.to_string(),
+                        },
+                    )
+                    .is_ok();
+            }
+            return false;
+        }
+
+        // 0. Esc during a transformed Vietnamese composition restores exact raw ASCII keystrokes
+        if vk == VK_ESCAPE.0 && self.is_composing() {
+            let restored = {
+                let mut st = self.state.borrow_mut();
+                if st.app_cfg.esc_restore_raw && st.macro_buf.is_empty() {
+                    let raw = st.engine.restore_raw();
+                    if raw.is_some() {
+                        st.engine.reset_all();
+                    }
+                    raw
+                } else {
+                    None
+                }
+            };
+            if let Some(raw_text) = restored {
+                self.commit_text_cleanly(context, raw_text, 0);
+                return true;
+            }
+            return false;
+        }
+
+        // 1. Backspace inside active composition or macro buffer
+        if vk == VK_BACK.0 {
+            if self.is_composing() {
+                let next_text = {
+                    let mut st = self.state.borrow_mut();
+                    if !st.macro_buf.is_empty() {
+                        st.macro_buf.pop();
+                        st.macro_buf.clone()
+                    } else {
+                        st.engine.backspace().text
+                    }
+                };
+                if next_text.is_empty() {
+                    let _ = self.run_edit(
+                        context,
+                        TF_ES_SYNC | TF_ES_READWRITE,
+                        EditOp::CancelComposition,
+                    );
+                } else {
+                    let _ = self.run_edit(
+                        context,
+                        TF_ES_SYNC | TF_ES_READWRITE,
+                        EditOp::UpdateComposition { text: next_text },
+                    );
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // 2. Space commits current word/macro + appends space cleanly
+        //    (omit trailing space when a macro uses `{cursor}` so snippet carets land inside tags/parens cleanly)
+        if vk == VK_SPACE.0 {
+            if self.is_composing() {
+                let (committed, left_steps, has_cursor) =
+                    self.finalize_buffer_with_boundary(Some(' '), true);
+                let out = if has_cursor {
+                    committed
+                } else {
+                    format!("{committed} ")
+                };
+                self.commit_text_cleanly(context, out, left_steps);
+                return true;
+            }
+            self.state.borrow_mut().engine.commit_with_boundary(' ');
+            return false;
+        }
+
+        // 2b. Enter & Tab for multi-line or `{cursor}` macros eaten cleanly so trigger keys never
+        //     leak into the expanded snippet, submit a chat form, or jump focus before `SendInput`.
+        if self.is_composing()
+            && (vk == VK_RETURN.0 || vk == VK_TAB.0)
+            && (self.pending_macro_is_multiline() || self.pending_macro_has_cursor())
+        {
+            let (committed, left_steps, _) = self.finalize_buffer_with_boundary(None, true);
+            self.commit_text_cleanly(context, committed, left_steps);
+            return true;
+        }
+
+        // 3. Printable US-QWERTY key (word/macro char OR guarded number-row/bracket key)
+        if let Some(ch) = vk_to_us_qwerty(vk) {
+            // Native TSF committed-word re-editing ("sửa dấu từ đã gõ") for both Telex & VNI:
+            // when starting fresh right after an existing Vietnamese word (e.g. cursor moved
+            // or Backspace deleted space after `hoa` / `duoc` / `mà`), re-hydrate it if `ch`
+            // genuinely transforms the word (`hoa`+`f` -> `hoà`, VNI `hoa`+`1` -> `hoá`).
+            if !self.is_composing() && self.can_rehydrate_key(ch) {
+                let prev_slot = Rc::new(RefCell::new(None));
+                let _ = self.run_edit(
+                    context,
+                    TF_ES_SYNC | TF_ES_READ,
+                    EditOp::ReadSurroundingWord {
+                        out: prev_slot.clone(),
+                    },
+                );
+                let prev_word = prev_slot.borrow_mut().take();
+                if let Some(word) = prev_word {
+                    let rehydrated = {
+                        let mut st = self.state.borrow_mut();
+                        st.engine.hydrate_and_push(&word, ch).map(|o| o.text)
+                    };
+                    if let Some(new_text) = rehydrated {
+                        let applied = Rc::new(RefCell::new(false));
+                        let _ = self.run_edit(
+                            context,
+                            TF_ES_SYNC | TF_ES_READWRITE,
+                            EditOp::ReplacePrevAndStartComposition {
+                                replace_utf16_len: word.encode_utf16().count() as i32,
+                                text: new_text,
+                                applied: applied.clone(),
+                            },
+                        );
+                        if *applied.borrow() {
+                            return true;
+                        }
+                        // Host edit control refused ShiftStart -> reset and fall through cleanly
+                        self.state.borrow_mut().engine.reset();
+                    }
+                }
+            }
+
+            if self.is_word_key(ch) {
+                let rendered = {
+                    let mut st = self.state.borrow_mut();
+                    if !st.macro_buf.is_empty()
+                        || (st.engine.is_empty()
+                            && st.app_cfg.has_macro_prefix(ch)
+                            && (ch == ';' || !st.engine.is_code_passthrough()))
+                    {
+                        st.macro_buf.push(ch);
+                        st.macro_buf.clone()
+                    } else {
+                        st.engine.push_char(ch).text
+                    }
+                };
+                if self
+                    .run_edit(
+                        context,
+                        TF_ES_SYNC | TF_ES_READWRITE,
+                        EditOp::UpdateComposition { text: rendered },
+                    )
+                    .is_err()
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.engine.reset();
+                    st.macro_buf.clear();
+                    return false;
+                }
+                return true;
+            }
+
+            if is_kbdvntc_remapped_vk(vk) || self.is_composing() {
+                if self.is_composing() {
+                    let allow_punct_macro = self.state.borrow().app_cfg.macro_on_punctuation;
+                    let (committed, left_steps, has_cursor) =
+                        self.finalize_buffer_with_boundary(Some(ch), allow_punct_macro);
+                    let steps = if has_cursor { left_steps + 1 } else { 0 };
+                    self.commit_text_cleanly(context, format!("{committed}{ch}"), steps);
+                    return true;
+                } else {
+                    self.state.borrow_mut().engine.commit_with_boundary(ch);
+                    return self
+                        .run_edit(
+                            context,
+                            TF_ES_SYNC | TF_ES_READWRITE,
+                            EditOp::InsertDirect {
+                                text: ch.to_string(),
+                            },
+                        )
+                        .is_ok();
+                }
+            }
+        }
+
+        // 4. Any other key (Enter, Esc, punctuation, arrows): commit cleanly and pass through
+        if vk == VK_RETURN.0 || vk == VK_ESCAPE.0 || self.is_composing() {
+            let allow_macro = vk == VK_RETURN.0 || vk == VK_TAB.0;
+            self.commit_if_composing(context, allow_macro);
+        }
+        false
+    }
+
+    fn activate_internal(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> Result<()> {
+        let Some(tm) = ptim else {
+            return Ok(());
+        };
+        if self.state.borrow().thread_mgr.is_some() {
+            let _ = self.deactivate_internal();
+        }
+        {
+            let mut st = self.state.borrow_mut();
+            st.thread_mgr = Some(tm.clone());
+            st.client_id = tid;
+        }
+
+        if let Ok(source) = tm.cast::<ITfSource>() {
+            let sink: ITfThreadMgrEventSink =
+                ComObjectInterface::<ITfThreadMgrEventSink>::as_interface_ref(self).to_owned();
+            if let Ok(cookie) = unsafe { source.AdviseSink(&ITfThreadMgrEventSink::IID, &sink) } {
+                self.state.borrow_mut().thread_mgr_sink_cookie = cookie;
+            }
+        }
+
+        if let Ok(key_mgr) = tm.cast::<ITfKeystrokeMgr>() {
+            let key_sink: ITfKeyEventSink =
+                ComObjectInterface::<ITfKeyEventSink>::as_interface_ref(self).to_owned();
+            unsafe {
+                let _ = key_mgr.AdviseKeyEventSink(tid, &key_sink, true);
+            }
+        }
+
+        self.reload_config_if_changed();
+        let enabled_now = {
+            let mut st = self.state.borrow_mut();
+            UltiKeyTextService::sync_preserved_key_locked(&mut st);
+            if st.app_cfg.debug_log {
+                log_line(
+                    LogLevel::Info,
+                    "ultikey-tsf",
+                    st.host_exe.as_deref(),
+                    &format!(
+                        "Activate tid={tid} enabled={} method={:?} hotkey={:?}",
+                        st.engine.config.enabled,
+                        st.engine.config.method,
+                        st.app_cfg.app_toggle_hotkey
+                    ),
+                );
+            }
+            st.engine.config.enabled
+        };
+        notify_tray_ve_state(enabled_now, false);
+        Ok(())
+    }
+
+    fn deactivate_internal(&self) -> Result<()> {
+        let (tm_opt, tid, cookie, active_pk, host_exe, debug) = {
+            let mut st = self.state.borrow_mut();
+            st.engine.reset_all();
+            st.macro_buf.clear();
+            st.slot.borrow_mut().composition = None;
+            let tm = st.thread_mgr.take();
+            let tid = st.client_id;
+            let cookie = st.thread_mgr_sink_cookie;
+            st.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
+            let pk = st.active_preserved_key.take();
+            (
+                tm,
+                tid,
+                cookie,
+                pk,
+                st.host_exe.clone(),
+                st.app_cfg.debug_log,
+            )
+        };
+        if debug {
+            log_line(
+                LogLevel::Info,
+                "ultikey-tsf",
+                host_exe.as_deref(),
+                &format!("Deactivate tid={tid}"),
+            );
+        }
+
+        if let Some(tm) = tm_opt {
+            if let Ok(key_mgr) = tm.cast::<ITfKeystrokeMgr>() {
+                unsafe {
+                    if let Some(pk) = active_pk {
+                        let _ = key_mgr.UnpreserveKey(&GUID_PRESERVEDKEY_ALT_Z, &pk);
+                    }
+                    let _ = key_mgr.UnadviseKeyEventSink(tid);
+                }
+            }
+            if cookie != TF_INVALID_COOKIE
+                && let Ok(source) = tm.cast::<ITfSource>()
+            {
+                unsafe {
+                    let _ = source.UnadviseSink(cookie);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn guard<F: FnOnce() -> Result<T>, T: Default>(op: &str, f: F) -> Result<T> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(res) => {
+            if let Err(ref e) = res {
+                log_line(
+                    LogLevel::Error,
+                    "ultikey-tsf",
+                    None,
+                    &format!("COM method {op} returned error: {e}"),
+                );
+            }
+            res
+        }
+        Err(payload) => {
+            log_line(
+                LogLevel::Error,
+                "ultikey-tsf",
+                None,
+                &format!("PANIC in COM method {op}: {}", extract_panic_message(&*payload)),
+            );
+            Ok(T::default())
+        }
+    }
+}
+
+impl ITfTextInputProcessor_Impl for UltiKeyTextService_Impl {
+    fn Activate(&self, ptim: windows_core::Ref<'_, ITfThreadMgr>, tid: u32) -> Result<()> {
+        guard("Activate", || self.activate_internal(ptim.as_ref(), tid))
+    }
+
+    fn Deactivate(&self) -> Result<()> {
+        guard("Deactivate", || self.deactivate_internal())
+    }
+}
+
+impl ITfTextInputProcessorEx_Impl for UltiKeyTextService_Impl {
+    fn ActivateEx(
+        &self,
+        ptim: windows_core::Ref<'_, ITfThreadMgr>,
+        tid: u32,
+        _dwflags: u32,
+    ) -> Result<()> {
+        guard("ActivateEx", || self.activate_internal(ptim.as_ref(), tid))
+    }
+}
+
+impl ITfThreadMgrEventSink_Impl for UltiKeyTextService_Impl {
+    fn OnInitDocumentMgr(&self, _pdim: windows_core::Ref<'_, ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnUninitDocumentMgr(&self, _pdim: windows_core::Ref<'_, ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnSetFocus(
+        &self,
+        _pdimfocus: windows_core::Ref<'_, ITfDocumentMgr>,
+        _pdimprevfocus: windows_core::Ref<'_, ITfDocumentMgr>,
+    ) -> Result<()> {
+        guard("ThreadMgr.OnSetFocus", || {
+            let mut st = self.state.borrow_mut();
+            st.engine.reset_all();
+            st.macro_buf.clear();
+            st.slot.borrow_mut().composition = None;
+            Ok(())
+        })
+    }
+
+    fn OnPushContext(&self, _pic: windows_core::Ref<'_, ITfContext>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPopContext(&self, _pic: windows_core::Ref<'_, ITfContext>) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl ITfKeyEventSink_Impl for UltiKeyTextService_Impl {
+    fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
+        guard("KeyEvent.OnSetFocus", || {
+            if !fforeground.as_bool() {
+                let mut st = self.state.borrow_mut();
+                st.engine.reset_all();
+                st.macro_buf.clear();
+                st.slot.borrow_mut().composition = None;
+            } else {
+                // Force immediate refresh on Alt+Tab focus gain so per-app memory / config edits apply immediately.
+                if let Some(past) = Instant::now().checked_sub(Duration::from_secs(1)) {
+                    self.state.borrow_mut().last_cfg_check = past;
+                }
+                self.reload_config_if_changed();
+                let enabled_now = self.state.borrow().engine.config.enabled;
+                notify_tray_ve_state(enabled_now, false);
+            }
+            Ok(())
+        })
+    }
+
+    fn OnTestKeyDown(
+        &self,
+        pic: windows_core::Ref<'_, ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Result<BOOL> {
+        guard("OnTestKeyDown", || {
+            let eat = self.should_eat_key(pic.as_ref(), wparam, lparam);
+            if !eat {
+                let vk = wparam.0 as u16;
+                if !is_standalone_modifier_vk(vk) {
+                    if self.is_composing() {
+                        if let Some(ctx) = pic.as_ref() {
+                            // Finalize active word before passing Enter/Tab/Arrows/Esc/Ctrl+* through.
+                            // Only expand macros on Enter/Tab — NEVER on Esc, arrows, or Ctrl chords.
+                            let allow_macro = !UltiKeyTextService::is_modifier_down()
+                                && (vk == VK_RETURN.0 || vk == VK_TAB.0);
+                            self.commit_if_composing(ctx, allow_macro);
+                        }
+                    } else if !UltiKeyTextService::is_modifier_down() {
+                        // Update cross-delimiter token context for non-eaten boundary keys
+                        // (e.g., Space clears code passthrough; leading `/`, `\`, `:`, `.` sets it).
+                        let mut st = self.state.borrow_mut();
+                        if vk == VK_SPACE.0 {
+                            st.engine.commit_with_boundary(' ');
+                        } else if let Some(ch) = vk_to_us_qwerty(vk) {
+                            st.engine.commit_with_boundary(ch);
+                        } else {
+                            st.engine.reset_all();
+                        }
+                    } else {
+                        self.state.borrow_mut().engine.reset_all();
+                    }
+                }
+            }
+            Ok(BOOL::from(eat))
+        })
+    }
+
+    fn OnTestKeyUp(
+        &self,
+        _pic: windows_core::Ref<'_, ITfContext>,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Result<BOOL> {
+        Ok(BOOL(0))
+    }
+
+    fn OnKeyDown(
+        &self,
+        pic: windows_core::Ref<'_, ITfContext>,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Result<BOOL> {
+        guard("OnKeyDown", || {
+            let Some(ctx) = pic.as_ref() else {
+                return Ok(BOOL(0));
+            };
+            Ok(BOOL::from(self.handle_key_down(ctx, wparam, lparam)))
+        })
+    }
+
+    fn OnKeyUp(
+        &self,
+        _pic: windows_core::Ref<'_, ITfContext>,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Result<BOOL> {
+        Ok(BOOL(0))
+    }
+
+    fn OnPreservedKey(
+        &self,
+        pic: windows_core::Ref<'_, ITfContext>,
+        rguid: *const windows_core::GUID,
+    ) -> Result<BOOL> {
+        guard("OnPreservedKey", || {
+            if !rguid.is_null() && unsafe { *rguid } == GUID_PRESERVEDKEY_ALT_Z {
+                self.reload_config_if_changed();
+                self.toggle_per_app_language(pic.as_ref());
+                return Ok(BOOL(1));
+            }
+            Ok(BOOL(0))
+        })
+    }
+}
+
+impl ITfCompositionSink_Impl for UltiKeyTextService_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _ecwrite: u32,
+        _pcomposition: windows_core::Ref<'_, ITfComposition>,
+    ) -> Result<()> {
+        guard("OnCompositionTerminated", || {
+            let mut st = self.state.borrow_mut();
+            st.slot.borrow_mut().composition = None;
+            st.engine.reset_all();
+            st.macro_buf.clear();
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwerty_decoder_handles_shift_capslock_and_symbols() {
+        // Letters XOR Shift ^ CapsLock
+        assert_eq!(vk_to_us_qwerty_with_state(b'A' as u16, false, false), Some('a'));
+        assert_eq!(vk_to_us_qwerty_with_state(b'A' as u16, true, false), Some('A'));
+        assert_eq!(vk_to_us_qwerty_with_state(b'A' as u16, false, true), Some('A'));
+        assert_eq!(vk_to_us_qwerty_with_state(b'A' as u16, true, true), Some('a'));
+        assert_eq!(vk_to_us_qwerty_with_state(b'Z' as u16, false, false), Some('z'));
+
+        // Digits & shifted symbols (unaffected by CapsLock!)
+        assert_eq!(vk_to_us_qwerty_with_state(b'1' as u16, false, true), Some('1'));
+        assert_eq!(vk_to_us_qwerty_with_state(b'1' as u16, true, false), Some('!'));
+        assert_eq!(vk_to_us_qwerty_with_state(b'2' as u16, true, false), Some('@'));
+        assert_eq!(vk_to_us_qwerty_with_state(b'0' as u16, true, false), Some(')'));
+
+        // OEM keys
+        assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_MINUS.0, false, false), Some('-'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_MINUS.0, true, false), Some('_'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_4.0, false, false), Some('['));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_4.0, true, false), Some('{'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_6.0, false, false), Some(']'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_6.0, true, false), Some('}'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_1.0, false, false), Some(';'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_1.0, true, false), Some(':'));
+    }
+
+    #[test]
+    fn kbdvntc_shield_covers_number_row_and_brackets() {
+        for vk in b'0'..=b'9' {
+            assert!(is_kbdvntc_remapped_vk(vk as u16));
+        }
+        assert!(is_kbdvntc_remapped_vk(VK_OEM_MINUS.0));
+        assert!(is_kbdvntc_remapped_vk(VK_OEM_PLUS.0));
+        assert!(is_kbdvntc_remapped_vk(VK_OEM_4.0));
+        assert!(is_kbdvntc_remapped_vk(VK_OEM_6.0));
+        assert!(!is_kbdvntc_remapped_vk(b'A' as u16));
+        assert!(!is_kbdvntc_remapped_vk(VK_SPACE.0));
+    }
+
+    #[test]
+    fn standalone_modifiers_never_commit_prematurely() {
+        assert!(is_standalone_modifier_vk(VK_SHIFT.0));
+        assert!(is_standalone_modifier_vk(VK_LSHIFT.0));
+        assert!(is_standalone_modifier_vk(VK_CONTROL.0));
+        assert!(is_standalone_modifier_vk(VK_MENU.0));
+        assert!(is_standalone_modifier_vk(VK_CAPITAL.0));
+        assert!(!is_standalone_modifier_vk(VK_RETURN.0));
+        assert!(!is_standalone_modifier_vk(b'A' as u16));
+    }
+
+    static TEST_COM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn com_refcount_tracks_live_text_service_and_vni_rehydrate_and_macros() {
+        let _guard = TEST_COM_LOCK.lock().unwrap();
+        use windows::Win32::Foundation::{S_FALSE, S_OK};
+
+        // COM DLL must refuse unload while any UltiKeyTextService is alive
+        let svc = UltiKeyTextService::new();
+        assert_eq!(crate::DllCanUnloadNow(), S_FALSE);
+
+        // VNI digit re-hydration support
+        assert!(svc.can_rehydrate_key('a'));
+        svc.state.borrow_mut().engine.config.method = InputMethod::Vni;
+        assert!(svc.can_rehydrate_key('1'));
+        assert!(svc.can_rehydrate_key('7'));
+
+        // Switch back to Telex and check UniKey macro with Telex trigger (`tw`) + Esc macro suppression
+        {
+            let mut st = svc.state.borrow_mut();
+            st.engine.config.method = InputMethod::Telex;
+            st.app_cfg.macros.insert("tw".into(), "trung ương".into());
+            st.app_cfg.macros.insert(";vn".into(), "Việt Nam".into());
+            st.engine.push_char('t');
+            st.engine.push_char('w');
+        }
+        let svc_obj = windows_core::ComObject::new(svc);
+        assert_eq!(
+            svc_obj.finalize_buffer_with_boundary(Some(' '), true).0,
+            "trung ương"
+        );
+
+        // Pressing Esc (`allow_macro = false`) on `;vn` must NOT expand to `Việt Nam`
+        svc_obj.state.borrow_mut().macro_buf.push_str(";vn");
+        assert_eq!(svc_obj.finalize_buffer_with_boundary(None, false).0, ";vn");
+
+        // After dropping the COM object, DLL_REF_COUNT returns to 0 (S_OK)
+        drop(svc_obj);
+        assert_eq!(crate::DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn all_recommended_macros_end_to_end_and_multiline_sendinput_layout() {
+        let _guard = TEST_COM_LOCK.lock().unwrap();
+        use ultikey_core::config::RECOMMENDED_MACROS;
+
+        let svc = UltiKeyTextService::new();
+        {
+            let mut st = svc.state.borrow_mut();
+            st.app_cfg = AppConfig::default();
+            st.engine.config = st.app_cfg.to_engine_config(None);
+        }
+        let svc_obj = windows_core::ComObject::new(svc);
+
+        // 1. Simulate typing EVERY single one of the 15 recommended single-line macros into macro_buf
+        for &(key, _) in RECOMMENDED_MACROS {
+            for ch in key.chars() {
+                assert!(
+                    svc_obj.is_word_key(ch),
+                    "key {key}: char {ch:?} was rejected by is_word_key"
+                );
+                svc_obj.state.borrow_mut().macro_buf.push(ch);
+            }
+
+            assert!(
+                !svc_obj.pending_macro_is_multiline(),
+                "default macro {key} must stay single-line"
+            );
+            assert!(!svc_obj.should_eat_key(None, WPARAM(VK_RETURN.0 as usize), LPARAM(0)));
+            assert!(svc_obj.should_eat_key(None, WPARAM(VK_SPACE.0 as usize), LPARAM(0)));
+
+            let (out, left_steps, has_cursor) = svc_obj.finalize_buffer_with_boundary(Some(' '), true);
+            assert_eq!(left_steps, 0);
+            assert!(!has_cursor);
+            assert_ne!(out, key, "macro {key} did not expand");
+            assert!(
+                !out.contains('{') && !out.contains('}'),
+                "macro {key} left placeholder: {out}"
+            );
+            assert!(!out.contains('\n'), "default macro {key} unexpectedly had newline");
+            assert!(!svc_obj.is_composing());
+        }
+
+        // 2. Verify custom multi-line macro still builds balanced SendInput events cleanly
+        {
+            let mut st = svc_obj.state.borrow_mut();
+            st.app_cfg
+                .macros
+                .insert(";ml".into(), "Dòng 1\nDòng 2\nDòng 3".into());
+            st.macro_buf.push_str(";ml");
+        }
+        assert!(svc_obj.pending_macro_is_multiline());
+        assert!(svc_obj.should_eat_key(None, WPARAM(VK_RETURN.0 as usize), LPARAM(0)));
+        assert!(svc_obj.should_eat_key(None, WPARAM(VK_TAB.0 as usize), LPARAM(0)));
+        let (ml_text, _, _) = svc_obj.finalize_buffer_with_boundary(None, true);
+        let events = build_multiline_sendinput_events(&format!("{ml_text} "));
+        let non_newlines_utf16: usize = format!("{ml_text} ")
+            .split('\n')
+            .map(|l| l.encode_utf16().count())
+            .sum();
+        assert_eq!(events.len(), non_newlines_utf16 * 2 + 2 * 4);
+
+        let mut shift_depth = 0i32;
+        let mut return_presses = 0usize;
+        let mut unicode_units: Vec<u16> = Vec::new();
+        for ev in &events {
+            let ki = unsafe { ev.Anonymous.ki };
+            if ki.dwFlags.contains(KEYEVENTF_UNICODE) {
+                assert_eq!(shift_depth, 0);
+                if !ki.dwFlags.contains(KEYEVENTF_KEYUP) {
+                    unicode_units.push(ki.wScan);
+                }
+            } else if ki.wVk == VK_LSHIFT {
+                if ki.dwFlags.contains(KEYEVENTF_KEYUP) {
+                    shift_depth -= 1;
+                } else {
+                    shift_depth += 1;
+                }
+            } else if ki.wVk == VK_RETURN && !ki.dwFlags.contains(KEYEVENTF_KEYUP) {
+                assert_eq!(shift_depth, 1);
+                return_presses += 1;
+            }
+        }
+        assert_eq!(shift_depth, 0);
+        assert_eq!(return_presses, 2);
+        let reconstructed = String::from_utf16(&unicode_units).unwrap();
+        assert_eq!(reconstructed, format!("{ml_text} ").replace('\n', ""));
+
+        // 3. Verify URL passthrough guard: `/mail` must NOT trigger inside `https://example.com/mail`
+        {
+            let mut st = svc_obj.state.borrow_mut();
+            st.app_cfg.macros.insert("/mail".into(), "EXPANDED".into());
+            st.engine.commit_with_boundary('/'); // enters code_passthrough
+            assert!(st.engine.is_code_passthrough());
+        }
+        assert!(!svc_obj.is_word_key('/'));
+
+        // Reset via Space -> `/mail` DOES work cleanly at start of a normal word
+        svc_obj.state.borrow_mut().engine.commit_with_boundary(' ');
+        assert!(svc_obj.is_word_key('/'));
+
+        // 4. Verify punctuation toggle (`macro_on_punctuation = false`)
+        {
+            let mut st = svc_obj.state.borrow_mut();
+            st.app_cfg.macro_on_punctuation = false;
+            st.macro_buf.push_str(";vn");
+        }
+        let allow_punct = svc_obj.state.borrow().app_cfg.macro_on_punctuation;
+        assert_eq!(
+            svc_obj.finalize_buffer_with_boundary(Some('.'), allow_punct).0,
+            ";vn"
+        );
+
+        // 5. Verify `{cursor}` macro eats Tab & Enter cleanly and returns exact left_steps
+        {
+            let mut st = svc_obj.state.borrow_mut();
+            st.app_cfg
+                .macros
+                .insert(";a".into(), "<a href=\"{cursor}\"></a>".into());
+            st.macro_buf.push_str(";a");
+        }
+        assert!(svc_obj.pending_macro_has_cursor());
+        assert!(svc_obj.should_eat_key(None, WPARAM(VK_TAB.0 as usize), LPARAM(0)));
+        assert!(svc_obj.should_eat_key(None, WPARAM(VK_RETURN.0 as usize), LPARAM(0)));
+        assert_eq!(
+            svc_obj.finalize_buffer_with_boundary(None, true),
+            ("<a href=\"\"></a>".to_string(), 6, true)
+        );
+
+        // 6. Verify VK_LEFT SendInput temporarily releases held Shift so caret moves without selecting text
+        let left_with_shift = build_left_arrow_sendinput_events(3, true, false);
+        assert_eq!(left_with_shift.len(), 8); // LShift up + 3*(Left down+up) + LShift down
+        unsafe {
+            let first = left_with_shift[0].Anonymous.ki;
+            let last = left_with_shift[7].Anonymous.ki;
+            assert_eq!(first.wVk, VK_LSHIFT);
+            assert!(first.dwFlags.contains(KEYEVENTF_KEYUP));
+            assert_eq!(last.wVk, VK_LSHIFT);
+            assert!(!last.dwFlags.contains(KEYEVENTF_KEYUP));
+        }
+
+        drop(svc_obj);
+    }
+
+    #[test]
+    fn per_app_memory_and_esc_eat_behavior() {
+        let _guard = TEST_COM_LOCK.lock().unwrap();
+        let tmp_states = std::env::temp_dir().join(format!(
+            "ultikey_tsf_app_mem_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_states);
+
+        let svc = UltiKeyTextService::new();
+        {
+            let mut st = svc.state.borrow_mut();
+            st.app_cfg = AppConfig::default();
+            st.host_exe = Some("code.exe".to_string());
+            st.app_states_path = tmp_states.clone();
+            st.remembered_enabled = None;
+            st.engine.config = st.compute_engine_config();
+            // `code.exe` defaults to English via `english_apps`
+            assert!(!st.engine.config.enabled);
+        }
+        let svc_obj = windows_core::ComObject::new(svc);
+
+        // Simulate Alt+Z toggle inside `code.exe` -> enables Vietnamese and persists to app_states.json
+        svc_obj.toggle_per_app_language(None);
+        assert!(svc_obj.state.borrow().engine.config.enabled);
+        assert_eq!(get_app_state(&tmp_states, "code.exe"), Some(true));
+
+        // While typing transformed Vietnamese `vieetj` -> `việt`, Esc MUST be eaten to restore raw ASCII
+        {
+            let mut st = svc_obj.state.borrow_mut();
+            for ch in "vieetj".chars() {
+                st.engine.push_char(ch);
+            }
+            assert_eq!(st.engine.current_text(), "việt");
+        }
+        assert!(svc_obj.should_eat_key(None, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0)));
+
+        // While typing plain ASCII `hello` (no Vietnamese marks), Esc MUST pass through
+        {
+            let mut st = svc_obj.state.borrow_mut();
+            st.engine.reset_all();
+            for ch in "hello".chars() {
+                st.engine.push_char(ch);
+            }
+        }
+        assert!(!svc_obj.should_eat_key(None, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0)));
+
+        drop(svc_obj);
+        let _ = fs::remove_file(&tmp_states);
+    }
+
+    #[test]
+    fn hotkey_to_preserved_key_covers_all_variants() {
+        let alt_z = hotkey_to_preserved_key(AppToggleHotkey::AltZ).unwrap();
+        assert_eq!(alt_z.uVKey, 0x5A);
+        assert_eq!(alt_z.uModifiers, TF_MOD_ALT);
+
+        let ctrl_alt_z = hotkey_to_preserved_key(AppToggleHotkey::CtrlAltZ).unwrap();
+        assert_eq!(ctrl_alt_z.uModifiers, TF_MOD_CONTROL | TF_MOD_ALT);
+
+        let ctrl_shift_z = hotkey_to_preserved_key(AppToggleHotkey::CtrlShiftZ).unwrap();
+        assert_eq!(ctrl_shift_z.uModifiers, TF_MOD_CONTROL | TF_MOD_SHIFT);
+
+        assert!(hotkey_to_preserved_key(AppToggleHotkey::Disabled).is_none());
+
+        assert!(matches_app_toggle_hotkey_with_state(
+            AppToggleHotkey::AltZ,
+            0x5A,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!matches_app_toggle_hotkey_with_state(
+            AppToggleHotkey::AltZ,
+            0x5A,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(matches_app_toggle_hotkey_with_state(
+            AppToggleHotkey::CtrlAltZ,
+            0x5A,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(matches_app_toggle_hotkey_with_state(
+            AppToggleHotkey::CtrlShiftZ,
+            0x5A,
+            true,
+            false,
+            true,
+            false
+        ));
+        assert!(!matches_app_toggle_hotkey_with_state(
+            AppToggleHotkey::Disabled,
+            0x5A,
+            false,
+            true,
+            false,
+            false
+        ));
+    }
+}

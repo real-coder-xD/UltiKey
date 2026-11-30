@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: UltiKey.UltiKey
+PackageVersion: 0.2.0
+PackageLocale: vi-VN
+Publisher: UltiKey
+PackageName: UltiKey
+License: MIT
+ShortDescription: Bộ gõ tiếng Việt thuần Windows TSF viết bằng Rust (Telex/VNI, zero-daemon, Dual-Arch x64+x86).
+InstallerType: exe
+InstallerSwitches:
+  Silent: /install
+  SilentWithProgress: /install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/real-coder-xD/UltiKey/releases/download/v0.2.0/UltiKeySetup.exe
+    InstallerSha256: af851f4e33b04214afc08a668b8d1695a8d08daca3bb670a2d2ee38ad7f1e815
+ManifestType: singleton
+ManifestVersion: 1.6.0
