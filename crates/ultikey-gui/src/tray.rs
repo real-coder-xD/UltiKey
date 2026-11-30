@@ -80,6 +80,7 @@ const TIMER_VE_POLL: usize = 3;
 const TIMER_VERIFY_SWITCH: usize = 5;
 const VERIFY_SWITCH_BUSY_RETRY_MS: u32 = 100;
 const VERIFY_SWITCH_WIN_SPACE_WAIT_MS: u32 = 350;
+const MAX_VERIFY_BUSY_DEFERS: u32 = 15;
 const MAX_TRAY_RETRIES: u32 = 60;
 const LANGID_VIETNAMESE: u16 = 0x042A;
 const LANGID_ENGLISH_US: u16 = 0x0409;
@@ -133,6 +134,7 @@ static PRE_CLICK_SNAP: Mutex<Option<PreClickSnapshot>> = Mutex::new(None);
 /// Pending Windows language switch target: -1 = none, 0 = ENG, 1 = VIE
 static PENDING_SWITCH_TARGET: AtomicI8 = AtomicI8::new(-1);
 static PENDING_SWITCH_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+static PENDING_SWITCH_BUSY_DEFERS: AtomicU32 = AtomicU32::new(0);
 static PENDING_SWITCH_MAX: AtomicU32 = AtomicU32::new(1);
 /// Whether `verify_pending_windows_switch` may restore foreground to `last_valid_desktop_hwnd()`
 /// before dispatching Tier 2 `Win + Space` (disabled on double-click revert and when showing Settings
@@ -1302,14 +1304,17 @@ fn post_lang_change_request_to_window(hwnd: HWND, target_hkl: HKL) -> bool {
 
 /// Briefly take real foreground + TSF document focus on our invisible 1x1 `focus_hwnd` (succeeding
 /// via Windows' tray-click foreground grant), activate the target TSF profile at the session level,
-/// and hand foreground directly to `restore_hwnd` BEFORE hiding `focus_hwnd` (hiding first would
-/// surrender our foreground lock and cause `SetForegroundWindow(lh)` to fail).
-fn activate_tsf_profile_with_focus(
+/// run `handoff` WHILE `focus_hwnd` still owns foreground rights (so `SetForegroundWindow` to a
+/// desktop app or UltiKey Settings succeeds reliably), and THEN hide `focus_hwnd`.
+fn activate_tsf_profile_with_handoff<F>(
     st: &ThreadLocalTray,
     to_vietnamese: bool,
     target_hkl: Option<HKL>,
-    restore_hwnd: Option<HWND>,
-) -> bool {
+    handoff: F,
+) -> bool
+where
+    F: FnOnce(),
+{
     let have_helper = !st.focus_hwnd.0.is_null() && unsafe { IsWindow(Some(st.focus_hwnd)).as_bool() };
     if have_helper {
         unsafe {
@@ -1328,19 +1333,30 @@ fn activate_tsf_profile_with_focus(
     });
 
     // Transfer foreground WHILE `focus_hwnd` still owns foreground rights, THEN hide `focus_hwnd`.
-    if let Some(lh) = restore_hwnd
-        && unsafe { IsWindow(Some(lh)).as_bool() }
-    {
-        unsafe {
-            let _ = SetForegroundWindow(lh);
-        }
-    }
+    handoff();
     if have_helper {
         unsafe {
             let _ = ShowWindow(st.focus_hwnd, SW_HIDE);
         }
     }
     ok
+}
+
+fn activate_tsf_profile_with_focus(
+    st: &ThreadLocalTray,
+    to_vietnamese: bool,
+    target_hkl: Option<HKL>,
+    restore_hwnd: Option<HWND>,
+) -> bool {
+    activate_tsf_profile_with_handoff(st, to_vietnamese, target_hkl, || {
+        if let Some(lh) = restore_hwnd
+            && unsafe { IsWindow(Some(lh)).as_bool() }
+        {
+            unsafe {
+                let _ = SetForegroundWindow(lh);
+            }
+        }
+    })
 }
 
 /// Hand foreground focus cleanly back to `target_hwnd` by briefly taking foreground on `focus_hwnd`
@@ -1392,10 +1408,25 @@ fn build_win_space_inputs() -> [INPUT; 4] {
     ]
 }
 
+/// Check whether the user is currently holding any modifier key (`Ctrl`/`Alt`/`Shift`/`Win`)
+/// so synthetic `Win + Space` never collides with an in-progress user chord.
+fn are_modifier_keys_held() -> bool {
+    unsafe {
+        [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+            .iter()
+            .any(|vk| (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0)
+    }
+}
+
 /// Native Windows 10/11 system input switcher fallback (`Win + Space`), executed on a short
 /// background thread ONLY when Tier 1 TSF `ActivateProfile` did not flip a per-window/Admin/UWP
-/// target. Serialized via `WIN_SPACE_IN_FLIGHT` so overlapping calls never interleave `VK_LWIN`.
+/// target. Serialized via `WIN_SPACE_IN_FLIGHT` so overlapping calls never interleave `VK_LWIN`,
+/// and gated synchronously on `are_modifier_keys_held()` so held modifiers defer cleanly instead
+/// of silently consuming a verification attempt.
 fn send_win_space_async() -> bool {
+    if are_modifier_keys_held() {
+        return false;
+    }
     if WIN_SPACE_IN_FLIGHT
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -1413,11 +1444,8 @@ fn send_win_space_async() -> bool {
             }
             let _guard = InFlightGuard;
             unsafe {
-                // Never fire Win+Space if user is physically holding Ctrl/Alt/Shift/Win
-                let mods_held = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-                    .iter()
-                    .any(|vk| (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0);
-                if mods_held {
+                // Re-check inside worker in case a modifier was pressed during thread startup
+                if are_modifier_keys_held() {
                     return;
                 }
                 let seq = build_win_space_inputs();
@@ -1489,23 +1517,34 @@ fn read_external_window_is_vi() -> Option<bool> {
     None
 }
 
-/// Read the REAL external Windows desktop input language (`VIE` vs `ENG`), prioritizing the
-/// active/last desktop window's UI thread HKL so our own hidden tray thread never masks it.
-fn read_live_windows_is_vi() -> Option<bool> {
-    read_external_window_is_vi().or_else(is_session_profile_vietnamese)
+/// Whether committing a Windows language state (`VIE` vs `ENG`) should also synchronize
+/// `ACTIVE_VE_IS_VI` and clear `PER_APP_DISABLED_PID`. Preserves an active per-app Blue `E` pause
+/// when Windows is on `VIE` (`is_vi == true`) for the currently disabled foreground app.
+fn should_sync_ve_to_windows_lang(is_vi: bool, per_app_disabled_for_fg: bool) -> bool {
+    !is_vi || !per_app_disabled_for_fg
+}
+
+fn commit_windows_lang_state(is_vi: bool) {
+    ACTIVE_HKL_IS_VI.store(is_vi, Ordering::SeqCst);
+    if should_sync_ve_to_windows_lang(is_vi, is_per_app_disabled_for_current_fg()) {
+        PER_APP_DISABLED_PID.store(0, Ordering::SeqCst);
+        ACTIVE_VE_IS_VI.store(is_vi, Ordering::SeqCst);
+    }
 }
 
 /// Detect whether the active foreground desktop window currently uses Windows Vietnamese layout (`0x042A`),
 /// staying in lockstep even when the user switches via Windows' taskbar `ENG`/`VIE` popup or `Win+Space`.
 fn poll_foreground_hkl(st: &ThreadLocalTray, refresh_icon: bool) {
-    let Some(is_vi_hkl) = read_live_windows_is_vi() else {
+    let external_is_vi = read_external_window_is_vi();
+    let Some(is_vi_hkl) = external_is_vi.or_else(is_session_profile_vietnamese) else {
         return;
     };
     let pending = PENDING_SWITCH_TARGET.load(Ordering::SeqCst);
     if pending != -1 {
         let want_vi = pending == 1;
-        if read_external_window_is_vi() == Some(want_vi) {
+        if external_is_vi == Some(want_vi) {
             PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+            PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
             unsafe {
                 let _ = KillTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH);
             }
@@ -1519,7 +1558,7 @@ fn poll_foreground_hkl(st: &ThreadLocalTray, refresh_icon: bool) {
         // Synchronize UltiKey's tray state directly with Windows' VIE/ENG switch, while
         // preserving an active per-app Blue E pause if the foreground app ALREADY reported it
         // right as Windows entered VIE (e.g. `code.exe` in `english_apps`).
-        if !is_vi_hkl || !is_per_app_disabled_for_current_fg() {
+        if should_sync_ve_to_windows_lang(is_vi_hkl, is_per_app_disabled_for_current_fg()) {
             PER_APP_DISABLED_PID.store(0, Ordering::SeqCst);
             ACTIVE_VE_IS_VI.store(is_vi_hkl, Ordering::SeqCst);
         }
@@ -1601,6 +1640,7 @@ fn evaluate_tsf_profile_change(
 struct VerifySwitchInput {
     pending: i8,
     attempt: u32,
+    busy_defers: u32,
     max_cfg: u32,
     external_is_vi: Option<bool>,
     shell_tray_is_vi: Option<bool>,
@@ -1641,15 +1681,24 @@ where
         return VerifySwitchOutcome::Confirmed { want_vi };
     }
 
-    let max_attempts = if input.external_is_vi.is_none() {
+    let exhaust = |read_session: FSession| {
+        let real_vi = observed_is_vi.or_else(read_session).unwrap_or(want_vi);
+        VerifySwitchOutcome::Exhausted { real_vi }
+    };
+
+    let max_attempts = if observed_is_vi.is_none() {
         1
     } else {
         input.max_cfg.clamp(1, 4)
     };
     if input.attempt < max_attempts {
         if input.win_space_busy {
-            return VerifySwitchOutcome::DeferredBusy {
-                delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS,
+            return if input.busy_defers < MAX_VERIFY_BUSY_DEFERS {
+                VerifySwitchOutcome::DeferredBusy {
+                    delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS,
+                }
+            } else {
+                exhaust(read_session_is_vi)
             };
         }
         if should_restore_foreground_on_verify(
@@ -1660,11 +1709,15 @@ where
             restore_fg();
         }
         if !send_win_space() {
-            return VerifySwitchOutcome::DeferredBusy {
-                delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS,
+            return if input.busy_defers < MAX_VERIFY_BUSY_DEFERS {
+                VerifySwitchOutcome::DeferredBusy {
+                    delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS,
+                }
+            } else {
+                exhaust(read_session_is_vi)
             };
         }
-        if input.external_is_vi.is_some() {
+        if observed_is_vi.is_some() {
             VerifySwitchOutcome::DispatchedWait {
                 delay_ms: VERIFY_SWITCH_WIN_SPACE_WAIT_MS,
             }
@@ -1672,10 +1725,7 @@ where
             VerifySwitchOutcome::DispatchedOptimistic { want_vi }
         }
     } else {
-        let real_vi = observed_is_vi
-            .or_else(read_session_is_vi)
-            .unwrap_or(want_vi);
-        VerifySwitchOutcome::Exhausted { real_vi }
+        exhaust(read_session_is_vi)
     }
 }
 
@@ -1691,6 +1741,7 @@ fn verify_pending_windows_switch(st: &ThreadLocalTray) {
         return;
     }
     let attempt = PENDING_SWITCH_ATTEMPTS.load(Ordering::SeqCst);
+    let busy_defers = PENDING_SWITCH_BUSY_DEFERS.load(Ordering::SeqCst);
     let max_cfg = PENDING_SWITCH_MAX.load(Ordering::SeqCst);
     let external_is_vi = read_external_window_is_vi();
     let shell_tray_is_vi = if external_is_vi.is_some() {
@@ -1704,12 +1755,13 @@ fn verify_pending_windows_switch(st: &ThreadLocalTray) {
     let last_hwnd = last_valid_desktop_hwnd();
     let target_is_gui = matches!((gui_hwnd, last_hwnd), (Some(gh), Some(lh)) if gh == lh);
     let allow_restore_fg = PENDING_SWITCH_RESTORE_FG.load(Ordering::SeqCst);
-    let win_space_busy = WIN_SPACE_IN_FLIGHT.load(Ordering::SeqCst);
+    let win_space_busy = WIN_SPACE_IN_FLIGHT.load(Ordering::SeqCst) || are_modifier_keys_held();
 
     let outcome = step_pending_windows_switch(
         VerifySwitchInput {
             pending,
             attempt,
+            busy_defers,
             max_cfg,
             external_is_vi,
             shell_tray_is_vi,
@@ -1734,17 +1786,20 @@ fn verify_pending_windows_switch(st: &ThreadLocalTray) {
         VerifySwitchOutcome::Idle => {}
         VerifySwitchOutcome::Confirmed { want_vi } => {
             PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
-            ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
-            ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
+            PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
+            commit_windows_lang_state(want_vi);
             apply_tray_icon(st, false);
         }
         VerifySwitchOutcome::DeferredBusy { delay_ms } => {
-            // Another Win+Space tap is still in flight; do not consume an attempt or clear pending.
+            // Another Win+Space tap is still in flight or user is holding a modifier key;
+            // do not consume an attempt or clear pending (bounded by MAX_VERIFY_BUSY_DEFERS).
+            PENDING_SWITCH_BUSY_DEFERS.fetch_add(1, Ordering::SeqCst);
             unsafe {
                 let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, delay_ms, None);
             }
         }
         VerifySwitchOutcome::DispatchedWait { delay_ms } => {
+            PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
             PENDING_SWITCH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
             // Give Windows 10/11 Win+Space overlay ample time (~350ms) to commit without double-firing
             unsafe {
@@ -1752,17 +1807,17 @@ fn verify_pending_windows_switch(st: &ThreadLocalTray) {
             }
         }
         VerifySwitchOutcome::DispatchedOptimistic { want_vi } => {
+            PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
             PENDING_SWITCH_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
             PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
-            ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
-            ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
+            commit_windows_lang_state(want_vi);
             apply_tray_icon(st, false);
         }
         VerifySwitchOutcome::Exhausted { real_vi } => {
             // Never leave tray icon out of sync with real Windows taskbar state
             PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
-            ACTIVE_HKL_IS_VI.store(real_vi, Ordering::SeqCst);
-            ACTIVE_VE_IS_VI.store(real_vi, Ordering::SeqCst);
+            PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
+            commit_windows_lang_state(real_vi);
             apply_tray_icon(st, false);
         }
     }
@@ -1880,6 +1935,7 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
         // Fast-path: Windows is ALREADY on VIE and we only lifted a per-app/global pause.
         if want_vi && read_external_window_is_vi() == Some(true) {
             PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+            PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
             unsafe {
                 let _ = KillTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH);
             }
@@ -1895,6 +1951,7 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
             ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
             PENDING_SWITCH_TARGET.store(if want_vi { 1 } else { 0 }, Ordering::SeqCst);
             PENDING_SWITCH_ATTEMPTS.store(0, Ordering::SeqCst);
+            PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
             PENDING_SWITCH_MAX
                 .store((hkls.len().saturating_sub(1) as u32).clamp(1, 4), Ordering::SeqCst);
             PENDING_SWITCH_RESTORE_FG.store(true, Ordering::SeqCst);
@@ -1934,19 +1991,22 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
 
 /// Revert every side-effect of click #1 (language switch, `cfg.enabled`, `app_states.json`,
 /// per-app PID) if the user immediately completed a double-click to open settings.
-fn revert_recent_single_click_on_dblclk(st: &ThreadLocalTray) {
+/// When `handoff_to_gui` is `true` and TSF focus helper was used, hands foreground directly to
+/// Settings BEFORE hiding `focus_hwnd` and returns `true` so the caller does not show it twice.
+fn revert_recent_single_click_on_dblclk(st: &ThreadLocalTray, handoff_to_gui: bool) -> bool {
     unsafe {
         let _ = KillTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH);
     }
     PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+    PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
     PENDING_SWITCH_RESTORE_FG.store(false, Ordering::SeqCst);
     let snap = PRE_CLICK_SNAP.lock().ok().and_then(|mut g| g.take());
     let Some(snap) = snap else {
-        return;
+        return false;
     };
     let dbl_ms = unsafe { GetDoubleClickTime() }.clamp(250, 1000) as u64;
     if now_epoch_ms().saturating_sub(snap.clicked_at_ms) > dbl_ms {
-        return;
+        return false;
     }
 
     if let Some((exe, prev_state)) = snap.app_state_undo {
@@ -1956,19 +2016,31 @@ fn revert_recent_single_click_on_dblclk(st: &ThreadLocalTray) {
     PER_APP_DISABLED_PID.store(snap.was_per_app_disabled_pid, Ordering::SeqCst);
 
     let hkls = list_installed_hkls();
+    let mut gui_shown = false;
     if snap.did_switch_windows
         && hkls.len() >= 2
         && let Some(hkl) = pick_target_hkl(&hkls, snap.was_hkl_vi)
     {
-        let _ = activate_tsf_profile_with_focus(st, snap.was_hkl_vi, Some(hkl), None);
+        let mut external_after: Option<bool> = None;
+        let _ = activate_tsf_profile_with_handoff(st, snap.was_hkl_vi, Some(hkl), || {
+            // Read the previous desktop app's layout while `focus_hwnd` (ignored by
+            // `read_external_window_is_vi`) is foreground, THEN hand foreground directly to
+            // Settings BEFORE hiding `focus_hwnd` so our tray-click foreground lock is preserved.
+            external_after = read_external_window_is_vi();
+            if handoff_to_gui {
+                show_gui_window(st);
+                gui_shown = true;
+            }
+        });
         ACTIVE_HKL_IS_VI.store(snap.was_hkl_vi, Ordering::SeqCst);
         ACTIVE_VE_IS_VI.store(snap.was_ve_vi, Ordering::SeqCst);
         // Arm verification in case Tier 2 (`Win+Space`) already fired on a slower double-click.
         // Keep `PENDING_SWITCH_RESTORE_FG = false` so verification never steals focus away from
-        // the Settings window that `show_gui_window` opens right after this revert.
-        if read_external_window_is_vi() != Some(snap.was_hkl_vi) {
+        // the Settings window opened right after this revert.
+        if external_after != Some(snap.was_hkl_vi) {
             PENDING_SWITCH_TARGET.store(if snap.was_hkl_vi { 1 } else { 0 }, Ordering::SeqCst);
             PENDING_SWITCH_ATTEMPTS.store(0, Ordering::SeqCst);
+            PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
             PENDING_SWITCH_MAX
                 .store((hkls.len().saturating_sub(1) as u32).clamp(1, 4), Ordering::SeqCst);
             PENDING_SWITCH_RESTORE_FG.store(false, Ordering::SeqCst);
@@ -1982,6 +2054,7 @@ fn revert_recent_single_click_on_dblclk(st: &ThreadLocalTray) {
     }
     let _ = snap.was_vi;
     apply_tray_icon(st, false);
+    gui_shown
 }
 
 fn apply_tray_icon(st: &ThreadLocalTray, is_add: bool) -> bool {
@@ -2151,8 +2224,9 @@ unsafe extern "system" fn tray_wndproc(
             } else if ev == WM_LBUTTONDBLCLK {
                 IGNORE_NEXT_LBUTTONUP.store(true, Ordering::SeqCst);
                 tray_flyout::hide_flyout();
-                if let Some(st) = snapshot_tray() {
-                    revert_recent_single_click_on_dblclk(&st);
+                if let Some(st) = snapshot_tray()
+                    && !revert_recent_single_click_on_dblclk(&st, true)
+                {
                     show_gui_window(&st);
                 }
             }
@@ -2202,6 +2276,7 @@ unsafe extern "system" fn tray_wndproc(
                 PendingTsfProfileAction::ApplyExternal => {}
                 PendingTsfProfileAction::ConfirmPending => {
                     PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+                    PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_VERIFY_SWITCH);
                     }
@@ -2210,11 +2285,7 @@ unsafe extern "system" fn tray_wndproc(
                     return LRESULT(0);
                 }
             }
-            ACTIVE_HKL_IS_VI.store(is_vi, Ordering::SeqCst);
-            if !is_vi || !is_per_app_disabled_for_current_fg() {
-                PER_APP_DISABLED_PID.store(0, Ordering::SeqCst);
-                ACTIVE_VE_IS_VI.store(is_vi, Ordering::SeqCst);
-            }
+            commit_windows_lang_state(is_vi);
             if let Some(st) = snapshot_tray() {
                 apply_tray_icon(&st, false);
             }
@@ -2954,6 +3025,7 @@ mod tests {
             VerifySwitchInput {
                 pending: 1,
                 attempt: 0,
+                busy_defers: 0,
                 max_cfg: 2,
                 external_is_vi: Some(false),
                 shell_tray_is_vi: None,
@@ -2984,6 +3056,7 @@ mod tests {
             VerifySwitchInput {
                 pending: 0,
                 attempt: 0,
+                busy_defers: 0,
                 max_cfg: 2,
                 external_is_vi: Some(true),
                 shell_tray_is_vi: None,
@@ -3067,6 +3140,7 @@ mod tests {
             VerifySwitchInput {
                 pending: 1,
                 attempt: 0,
+                busy_defers: 0,
                 max_cfg: 1,
                 external_is_vi: None,
                 shell_tray_is_vi: None,
@@ -3097,6 +3171,7 @@ mod tests {
             VerifySwitchInput {
                 pending: 0,
                 attempt: 0,
+                busy_defers: 0,
                 max_cfg: 2,
                 external_is_vi: None,
                 shell_tray_is_vi: None,
@@ -3122,6 +3197,7 @@ mod tests {
             VerifySwitchInput {
                 pending: 1,
                 attempt: 0,
+                busy_defers: 0,
                 max_cfg: 2,
                 external_is_vi: Some(false),
                 shell_tray_is_vi: None,
@@ -3146,6 +3222,7 @@ mod tests {
             VerifySwitchInput {
                 pending: 0,
                 attempt: 0,
+                busy_defers: 0,
                 max_cfg: 1,
                 external_is_vi: None,
                 shell_tray_is_vi: None,
@@ -3169,6 +3246,7 @@ mod tests {
             VerifySwitchInput {
                 pending: 1,
                 attempt: 0,
+                busy_defers: 0,
                 max_cfg: 2,
                 external_is_vi: None,
                 shell_tray_is_vi: Some(true),
@@ -3193,6 +3271,7 @@ mod tests {
                 VerifySwitchInput {
                     pending: 1,
                     attempt: 2,
+                    busy_defers: 0,
                     max_cfg: 2,
                     external_is_vi: Some(false),
                     shell_tray_is_vi: None,
@@ -3212,6 +3291,7 @@ mod tests {
                 VerifySwitchInput {
                     pending: 1,
                     attempt: 1,
+                    busy_defers: 0,
                     max_cfg: 4,
                     external_is_vi: None,
                     shell_tray_is_vi: None,
@@ -3231,6 +3311,7 @@ mod tests {
                 VerifySwitchInput {
                     pending: -1,
                     attempt: 0,
+                    busy_defers: 0,
                     max_cfg: 2,
                     external_is_vi: None,
                     shell_tray_is_vi: None,
@@ -3245,5 +3326,197 @@ mod tests {
             ),
             VerifySwitchOutcome::Idle
         );
+    }
+
+    #[test]
+    fn verify_switch_caps_busy_defers_and_uses_shell_tray_oracle_for_multi_layout() {
+        // Busy deferrals MUST cap at MAX_VERIFY_BUSY_DEFERS so TIMER_VERIFY_SWITCH never spins
+        // forever and freezes HKL/TSF/VE synchronization.
+        assert_eq!(
+            step_pending_windows_switch(
+                VerifySwitchInput {
+                    pending: 1,
+                    attempt: 0,
+                    busy_defers: MAX_VERIFY_BUSY_DEFERS - 1,
+                    max_cfg: 2,
+                    external_is_vi: Some(false),
+                    shell_tray_is_vi: None,
+                    allow_restore_fg: true,
+                    gui_is_fg: false,
+                    target_is_gui: false,
+                    win_space_busy: true,
+                },
+                || {},
+                || true,
+                || Some(true),
+            ),
+            VerifySwitchOutcome::DeferredBusy {
+                delay_ms: VERIFY_SWITCH_BUSY_RETRY_MS
+            }
+        );
+        assert_eq!(
+            step_pending_windows_switch(
+                VerifySwitchInput {
+                    pending: 1,
+                    attempt: 0,
+                    busy_defers: MAX_VERIFY_BUSY_DEFERS,
+                    max_cfg: 2,
+                    external_is_vi: Some(false),
+                    shell_tray_is_vi: None,
+                    allow_restore_fg: true,
+                    gui_is_fg: false,
+                    target_is_gui: false,
+                    win_space_busy: true,
+                },
+                || {},
+                || true,
+                || Some(true),
+            ),
+            VerifySwitchOutcome::Exhausted { real_vi: false }
+        );
+        // Same cap applies when `send_win_space` returns false repeatedly (e.g. spawn failure).
+        assert_eq!(
+            step_pending_windows_switch(
+                VerifySwitchInput {
+                    pending: 0,
+                    attempt: 0,
+                    busy_defers: MAX_VERIFY_BUSY_DEFERS,
+                    max_cfg: 2,
+                    external_is_vi: None,
+                    shell_tray_is_vi: Some(true),
+                    allow_restore_fg: true,
+                    gui_is_fg: false,
+                    target_is_gui: false,
+                    win_space_busy: false,
+                },
+                || {},
+                || false,
+                || Some(false),
+            ),
+            VerifySwitchOutcome::Exhausted { real_vi: true }
+        );
+
+        // 3+ layout bare-desktop case (`external_is_vi == None`, `shell_tray_is_vi == Some(false)`):
+        // must use `shell_tray_is_vi` as a real verification oracle (`DispatchedWait` up to `max_cfg`)
+        // instead of prematurely settling with `DispatchedOptimistic` after 1 Win+Space tap.
+        assert_eq!(
+            step_pending_windows_switch(
+                VerifySwitchInput {
+                    pending: 1,
+                    attempt: 0,
+                    busy_defers: 0,
+                    max_cfg: 2,
+                    external_is_vi: None,
+                    shell_tray_is_vi: Some(false),
+                    allow_restore_fg: true,
+                    gui_is_fg: false,
+                    target_is_gui: false,
+                    win_space_busy: false,
+                },
+                || {},
+                || true,
+                || Some(false),
+            ),
+            VerifySwitchOutcome::DispatchedWait {
+                delay_ms: VERIFY_SWITCH_WIN_SPACE_WAIT_MS
+            }
+        );
+        // Second tap (`attempt = 1 < max_cfg = 2`) still dispatches and waits on Shell_TrayWnd.
+        assert_eq!(
+            step_pending_windows_switch(
+                VerifySwitchInput {
+                    pending: 1,
+                    attempt: 1,
+                    busy_defers: 0,
+                    max_cfg: 2,
+                    external_is_vi: None,
+                    shell_tray_is_vi: Some(false),
+                    allow_restore_fg: true,
+                    gui_is_fg: false,
+                    target_is_gui: false,
+                    win_space_busy: false,
+                },
+                || {},
+                || true,
+                || Some(false),
+            ),
+            VerifySwitchOutcome::DispatchedWait {
+                delay_ms: VERIFY_SWITCH_WIN_SPACE_WAIT_MS
+            }
+        );
+        // After `max_cfg = 2` attempts with Shell_TrayWnd still false, exhausts to real_vi = false.
+        assert_eq!(
+            step_pending_windows_switch(
+                VerifySwitchInput {
+                    pending: 1,
+                    attempt: 2,
+                    busy_defers: 0,
+                    max_cfg: 2,
+                    external_is_vi: None,
+                    shell_tray_is_vi: Some(false),
+                    allow_restore_fg: true,
+                    gui_is_fg: false,
+                    target_is_gui: false,
+                    win_space_busy: false,
+                },
+                || {},
+                || true,
+                || Some(true),
+            ),
+            VerifySwitchOutcome::Exhausted { real_vi: false }
+        );
+    }
+
+    #[test]
+    fn windows_lang_sync_preserves_per_app_blue_e_and_focus_handoff_runs_before_hide() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+        // Switching to VIE while current foreground app has per-app Blue E pause must NOT clobber VE.
+        assert!(!should_sync_ve_to_windows_lang(true, true));
+        // Switching to VIE on a normal app DOES sync VE to true.
+        assert!(should_sync_ve_to_windows_lang(true, false));
+        // Switching to ENG always syncs VE to false and clears per-app disable.
+        assert!(should_sync_ve_to_windows_lang(false, true));
+        assert!(should_sync_ve_to_windows_lang(false, false));
+
+        // Verify `activate_tsf_profile_with_handoff` invokes its handoff closure WHILE `focus_hwnd`
+        // is still visible (preserving Windows foreground lock for `show_gui_window`), and hides
+        // `focus_hwnd` immediately afterward.
+        unsafe {
+            let hmod = GetModuleHandleW(None).unwrap();
+            let hinst: HINSTANCE = hmod.into();
+            let focus_hwnd =
+                create_focus_helper_window(hinst).expect("focus helper window must be created");
+            let (tx, _rx) = mpsc::channel();
+            let st = ThreadLocalTray {
+                hwnd: HWND::default(),
+                focus_hwnd,
+                app_icon: None,
+                vi_icon: None,
+                en_icon: None,
+                shared_cfg: Arc::new(Mutex::new(AppConfig::default())),
+                cfg_dirty: Arc::new(AtomicBool::new(false)),
+                force_quit: Arc::new(AtomicBool::new(false)),
+                cfg_path: std::env::temp_dir().join("ultikey_handoff_unused.json"),
+                tx,
+                egui_ctx: eframe::egui::Context::default(),
+            };
+
+            let mut visible_during_handoff = false;
+            let _ = activate_tsf_profile_with_handoff(&st, true, None, || {
+                visible_during_handoff = IsWindowVisible(focus_hwnd).as_bool();
+            });
+            let visible_after = IsWindowVisible(focus_hwnd).as_bool();
+            let _ = DestroyWindow(focus_hwnd);
+
+            assert!(
+                visible_during_handoff,
+                "handoff must run while focus_hwnd is still shown and owns foreground rights"
+            );
+            assert!(
+                !visible_after,
+                "focus_hwnd must be hidden after handoff completes"
+            );
+        }
     }
 }
