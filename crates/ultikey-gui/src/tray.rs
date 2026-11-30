@@ -27,7 +27,10 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyW, RegGetValueW,
+    RegSetValueExW,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -60,11 +63,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowExW, FindWindowW,
     GUITHREADINFO, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetWindowThreadProcessId, HICON, IsIconic, IsWindow, KillTimer, LWA_ALPHA, MSG, MSGFLT_ALLOW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+    GetWindowThreadProcessId, HICON, HWND_BROADCAST, IsIconic, IsWindow, KillTimer, LWA_ALPHA, MSG,
+    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, ShowWindow,
     WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_POPUP,
 };
 use windows_core::{GUID, Interface, PCWSTR, PWSTR, Result as WinResult, implement};
@@ -647,6 +650,8 @@ pub fn spawn_tray(
                 let _ = ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, None);
             }
         }
+
+        ensure_silent_language_hotkey();
 
         if let Some(session) = TrayTsfSession::init(hwnd) {
             TRAY_TSF.with(|cell| {
@@ -1505,9 +1510,47 @@ fn read_toggle_hotkey_value(value_name: &str) -> Option<String> {
     None
 }
 
+/// Ensure Windows native language toggle hotkey is configured to `1` (Left Alt + Shift)
+/// under `HKCU\Keyboard Layout\Toggle` so clicking the tray icon switches languages
+/// silently via hardware scan codes without triggering the Windows 10/11 `Win+Space` flyout.
+fn ensure_silent_language_hotkey() {
+    let current = read_toggle_hotkey_value("Language Hotkey");
+    if matches!(current.as_deref(), Some("1") | Some("2")) {
+        return;
+    }
+    let subkey = to_wide_null(r"Keyboard Layout\Toggle");
+    let mut hkey = HKEY::default();
+    if unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hkey) }.is_ok() {
+        let val_1 = to_wide_null("1");
+        let bytes = unsafe {
+            std::slice::from_raw_parts(val_1.as_ptr() as *const u8, val_1.len() * 2)
+        };
+        for name in &["Language Hotkey", "Hotkey"] {
+            let nw = to_wide_null(name);
+            unsafe {
+                let _ = RegSetValueExW(hkey, PCWSTR(nw.as_ptr()), Some(0), REG_SZ, Some(bytes));
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+            let _ = PostMessageW(
+                Some(HWND_BROADCAST),
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(subkey.as_ptr() as isize),
+            );
+        }
+    }
+}
+
 fn detect_silent_windows_switch_chord() -> SwitchChord {
-    let raw = read_toggle_hotkey_value("Language Hotkey")
+    let mut raw = read_toggle_hotkey_value("Language Hotkey")
         .or_else(|| read_toggle_hotkey_value("Hotkey"));
+    if !matches!(raw.as_deref(), Some("1") | Some("2")) {
+        ensure_silent_language_hotkey();
+        raw = read_toggle_hotkey_value("Language Hotkey")
+            .or_else(|| read_toggle_hotkey_value("Hotkey"));
+    }
     parse_toggle_language_hotkey(raw.as_deref())
 }
 
@@ -3895,5 +3938,14 @@ mod tests {
             assert_eq!(ctrl_shift[3].Anonymous.ki.wScan, 0x1D);
             assert!((ctrl_shift[3].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
         }
+
+        // ensure_silent_language_hotkey configures Language Hotkey to 1 (Left Alt+Shift)
+        // so detect_silent_windows_switch_chord detects a silent chord out-of-the-box.
+        ensure_silent_language_hotkey();
+        let chord = detect_silent_windows_switch_chord();
+        assert!(matches!(
+            chord,
+            SwitchChord::LeftAltShift | SwitchChord::LeftCtrlShift
+        ));
     }
 }

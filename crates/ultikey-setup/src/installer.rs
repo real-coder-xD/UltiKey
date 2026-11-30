@@ -32,7 +32,8 @@ use windows::Win32::UI::Shell::{
     IShellLinkW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetShellWindow, GetWindowThreadProcessId, PostMessageW, WM_APP,
+    FindWindowW, GetShellWindow, GetWindowThreadProcessId, HWND_BROADCAST, PostMessageW, WM_APP,
+    WM_SETTINGCHANGE,
 };
 use windows_core::{Interface, PCWSTR, PWSTR};
 
@@ -351,6 +352,27 @@ fn unregister_arp_uninstall() {
     }
 }
 
+/// Ensure Windows native language toggle hotkey is configured to `1` (Left Alt + Shift)
+/// under `HKCU\Keyboard Layout\Toggle` so the taskbar tray icon can switch languages
+/// silently without triggering the Windows 10/11 `Win+Space` flyout popup.
+fn ensure_silent_language_hotkey() {
+    let subkey = to_wide_null(r"Keyboard Layout\Toggle");
+    let mut hkey = HKEY::default();
+    if unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hkey) }.is_ok() {
+        set_reg_sz(hkey, "Language Hotkey", "1");
+        set_reg_sz(hkey, "Hotkey", "1");
+        unsafe {
+            let _ = RegCloseKey(hkey);
+            let _ = PostMessageW(
+                Some(HWND_BROADCAST),
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(subkey.as_ptr() as isize),
+            );
+        }
+    }
+}
+
 fn set_autostart_registry(exe_path: Option<&Path>) {
     let subkey = to_wide_null(RUN_SUBKEY);
     let val_name = to_wide_null("UltiKey");
@@ -620,6 +642,7 @@ pub fn perform_install(
         )?;
     }
     sync_windows_input_profiles(true);
+    ensure_silent_language_hotkey();
 
     on_progress(90, "Đang tạo lối tắt, đăng ký Installed Apps & khởi động...");
     // Copy running UltiKeySetup.exe into Program Files so Windows Settings -> Installed Apps can uninstall natively
