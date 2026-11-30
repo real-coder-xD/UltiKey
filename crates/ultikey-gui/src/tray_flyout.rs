@@ -1,4 +1,5 @@
 // Rust | crates/ultikey-gui/src/tray_flyout.rs | Modern Windows 11-style monochrome tray flyout card (SDF AA + ClearType)
+#![allow(dead_code)]
 
 use crate::clipboard;
 use std::fs;

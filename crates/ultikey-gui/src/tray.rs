@@ -162,6 +162,7 @@ static PENDING_SWITCH_RESTORE_FG: AtomicBool = AtomicBool::new(true);
 static TRAY_CFG_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum TrayUiCommand {
     ShowWindow,
     OpenTab(FlyoutNavTarget),
@@ -215,6 +216,7 @@ struct ThreadLocalTray {
     en_icon: Option<HICON>,
     shared_cfg: Arc<Mutex<AppConfig>>,
     cfg_dirty: Arc<AtomicBool>,
+    #[allow(dead_code)]
     force_quit: Arc<AtomicBool>,
     cfg_path: PathBuf,
     tx: mpsc::Sender<TrayUiCommand>,
@@ -2451,6 +2453,7 @@ fn show_gui_window(st: &ThreadLocalTray) {
     st.egui_ctx.request_repaint();
 }
 
+#[allow(dead_code)]
 fn quit_gui_window(st: &ThreadLocalTray) {
     st.force_quit.store(true, Ordering::SeqCst);
     let _ = st.tx.send(TrayUiCommand::ExitApp);
@@ -2471,6 +2474,7 @@ fn snapshot_tray() -> Option<ThreadLocalTray> {
     TRAY_CTX.lock().ok().and_then(|g| g.clone())
 }
 
+#[allow(dead_code)]
 fn show_modern_flyout() {
     let mut pt = POINT::default();
     unsafe {
@@ -2522,10 +2526,9 @@ unsafe extern "system" fn tray_wndproc(
     match msg {
         WM_TRAY_ICON => {
             let ev = lparam.0 as u32;
-            if ev == WM_RBUTTONUP {
-                show_modern_flyout();
-            } else if ev == WM_LBUTTONUP {
-                if IGNORE_NEXT_LBUTTONUP.swap(false, Ordering::SeqCst) {
+            if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP {
+                // Left OR right single click → silent toggle, no flyout/menu.
+                if ev == WM_LBUTTONUP && IGNORE_NEXT_LBUTTONUP.swap(false, Ordering::SeqCst) {
                     return LRESULT(0);
                 }
                 tray_flyout::hide_flyout();
