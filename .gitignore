@@ -3,9 +3,8 @@
 /target-*/
 /crates/ultikey-setup/target/
 
-# Staged & intermediate compiled artifacts (UltiKeySetup.exe + .sha256 are tracked at repo root)
+# Staged & intermediate compiled artifacts (UltiKeySetup.exe, .sha256, and UltiKey.exe are tracked at repo root)
 /crates/ultikey-setup/payload/
-/UltiKey.exe
 /ultikey-ctl.exe
 /SHA256SUMS.txt
 
