@@ -1459,9 +1459,9 @@ fn handoff_foreground_to(st: &ThreadLocalTray, target_hwnd: Option<HWND>) {
 }
 
 /// Windows native input-language switch chords:
-/// - `LeftAltShift` / `LeftCtrlShift` switch silently with ZERO right-side Windows flyout popup.
-/// - `WinSpace` is the universal fallback when silent hotkeys are disabled (`Language Hotkey = "3"`)
-///   or blocked by an active window.
+/// - `LeftAltShift` / `LeftCtrlShift` switch silently with ZERO right-side Windows flyout popup
+///   when configured in `HKCU\Keyboard Layout\Toggle`.
+/// - `WinSpace` is the universal Windows 10/11 default when `Language Hotkey` is unset or `"3"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwitchChord {
     LeftAltShift,
@@ -1471,16 +1471,17 @@ enum SwitchChord {
 
 fn parse_toggle_language_hotkey(raw: Option<&str>) -> SwitchChord {
     match raw.map(str::trim) {
+        Some("1") => SwitchChord::LeftAltShift,
         Some("2") => SwitchChord::LeftCtrlShift,
-        Some("3") => SwitchChord::WinSpace,
-        // Windows 10/11 default when key/value is missing or "1" is Left Alt + Shift (silent)
-        _ => SwitchChord::LeftAltShift,
+        // Windows 10/11 leaves `Between input languages` unassigned ("3" or absent) by default;
+        // do not waste 300ms sending a disabled Alt+Shift chord when unset.
+        _ => SwitchChord::WinSpace,
     }
 }
 
-fn detect_silent_windows_switch_chord() -> SwitchChord {
+fn read_toggle_hotkey_value(value_name: &str) -> Option<String> {
     let subkey = to_wide_null(r"Keyboard Layout\Toggle");
-    let value = to_wide_null("Language Hotkey");
+    let value = to_wide_null(value_name);
     let mut buf = [0u16; 16];
     let mut cb = (buf.len() * 2) as u32;
     let status = unsafe {
@@ -1497,10 +1498,17 @@ fn detect_silent_windows_switch_chord() -> SwitchChord {
     if status.is_ok() && cb >= 2 {
         let len = ((cb as usize) / 2).saturating_sub(1).min(buf.len());
         let s = String::from_utf16_lossy(&buf[..len]);
-        parse_toggle_language_hotkey(Some(&s))
-    } else {
-        parse_toggle_language_hotkey(None)
+        if !s.trim().is_empty() {
+            return Some(s);
+        }
     }
+    None
+}
+
+fn detect_silent_windows_switch_chord() -> SwitchChord {
+    let raw = read_toggle_hotkey_value("Language Hotkey")
+        .or_else(|| read_toggle_hotkey_value("Hotkey"));
+    parse_toggle_language_hotkey(raw.as_deref())
 }
 
 /// Build balanced `SendInput` events for the requested Windows language-switch chord.
@@ -1631,13 +1639,19 @@ fn send_switch_chord_async_ex(
                 let seq = build_switch_chord_inputs(chord);
                 let sz = std::mem::size_of::<INPUT>() as i32;
 
-                let _ = SendInput(&seq[0..1], sz);
-                thread::sleep(std::time::Duration::from_millis(15));
-                let _ = SendInput(&seq[1..2], sz);
-                thread::sleep(std::time::Duration::from_millis(20));
-                let _ = SendInput(&seq[2..3], sz);
-                thread::sleep(std::time::Duration::from_millis(20));
-                let _ = SendInput(&seq[3..4], sz);
+                if chord == SwitchChord::WinSpace {
+                    // Single atomic batch keeps VK_LWIN hold at 0ms so InputSwitch's _OnHotkey
+                    // sees VK_LWIN already released and calls UnhookModalAndHide immediately.
+                    let _ = SendInput(&seq, sz);
+                } else {
+                    let _ = SendInput(&seq[0..1], sz);
+                    thread::sleep(std::time::Duration::from_millis(8));
+                    let _ = SendInput(&seq[1..2], sz);
+                    thread::sleep(std::time::Duration::from_millis(10));
+                    let _ = SendInput(&seq[2..3], sz);
+                    thread::sleep(std::time::Duration::from_millis(8));
+                    let _ = SendInput(&seq[3..4], sz);
+                }
             }
         })
         .is_err()
@@ -3844,7 +3858,8 @@ mod tests {
 
     #[test]
     fn silent_switch_chord_parser_and_scancodes_cover_all_windows_modes() {
-        assert_eq!(parse_toggle_language_hotkey(None), SwitchChord::LeftAltShift);
+        assert_eq!(parse_toggle_language_hotkey(None), SwitchChord::WinSpace);
+        assert_eq!(parse_toggle_language_hotkey(Some("")), SwitchChord::WinSpace);
         assert_eq!(
             parse_toggle_language_hotkey(Some("1")),
             SwitchChord::LeftAltShift
