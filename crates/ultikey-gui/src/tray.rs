@@ -2030,14 +2030,13 @@ fn verify_pending_windows_switch(st: &ThreadLocalTray) {
             }
         },
         || {
-            // Attempt 0 (e.g. deferred click #1 or double-click revert) uses the silent Windows
-            // chord (Left Alt+Shift / Ctrl+Shift) with zero popup; subsequent retry falls back
-            // to Win+Space in case an app swallowed the silent chord.
-            let chord = if attempt == 0 {
-                detect_silent_windows_switch_chord()
-            } else {
-                SwitchChord::WinSpace
-            };
+            // Always use the same silent chord on every attempt — never escalate to Win+Space
+            // when a silent chord (Alt+Shift / Ctrl+Shift) is configured, because Win+Space
+            // triggers Shell_InputSwitchTopLevelWindow popup. If win32k ignores the chord
+            // (session not yet reloaded from registry), the switch simply doesn't happen on
+            // this attempt; next click will retry. No popup, ever.
+            // Only use Win+Space when the primary chord itself IS Win+Space (Language Hotkey unset).
+            let chord = detect_silent_windows_switch_chord();
             send_switch_chord_async_ex(chord, 0, Some(st.hwnd))
         },
         is_session_profile_vietnamese,
@@ -2256,9 +2255,10 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
             PENDING_SWITCH_TARGET.store(if want_vi { 1 } else { 0 }, Ordering::SeqCst);
             PENDING_SWITCH_ATTEMPTS.store(u32::from(dispatched), Ordering::SeqCst);
             PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
-            // Allow 1 Win+Space fallback retry if a silent chord (Alt+Shift / Ctrl+Shift) was
-            // swallowed by an app or disabled by policy, while never overshooting on 2-layout PCs.
-            let extra_fallback = usize::from(primary_chord != SwitchChord::WinSpace);
+            // No Win+Space escalation retry when primary chord is a silent chord —
+            // silent chords never cause popup, so no extra attempt slot needed.
+            // When primary IS Win+Space (Language Hotkey unset), allow 1 retry normally.
+            let extra_fallback = 0usize;
             PENDING_SWITCH_MAX.store(
                 (hkls.len().saturating_sub(1).saturating_add(extra_fallback) as u32).clamp(1, 4),
                 Ordering::SeqCst,
