@@ -27,6 +27,7 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -37,7 +38,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
     MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL, VK_F6, VK_F7, VK_F8,
-    VK_F9, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_F9, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
@@ -1456,8 +1457,54 @@ fn handoff_foreground_to(st: &ThreadLocalTray, target_hwnd: Option<HWND>) {
     }
 }
 
-/// Build balanced `SendInput` events for a single `Win + Space` tap with real hardware scan codes.
-fn build_win_space_inputs() -> [INPUT; 4] {
+/// Windows native input-language switch chords:
+/// - `LeftAltShift` / `LeftCtrlShift` switch silently with ZERO right-side Windows flyout popup.
+/// - `WinSpace` is the universal fallback when silent hotkeys are disabled (`Language Hotkey = "3"`)
+///   or blocked by an active window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchChord {
+    LeftAltShift,
+    LeftCtrlShift,
+    WinSpace,
+}
+
+fn parse_toggle_language_hotkey(raw: Option<&str>) -> SwitchChord {
+    match raw.map(str::trim) {
+        Some("2") => SwitchChord::LeftCtrlShift,
+        Some("3") => SwitchChord::WinSpace,
+        // Windows 10/11 default when key/value is missing or "1" is Left Alt + Shift (silent)
+        _ => SwitchChord::LeftAltShift,
+    }
+}
+
+fn detect_silent_windows_switch_chord() -> SwitchChord {
+    let subkey = to_wide_null(r"Keyboard Layout\Toggle");
+    let value = to_wide_null("Language Hotkey");
+    let mut buf = [0u16; 16];
+    let mut cb = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut cb),
+        )
+    };
+    if status.is_ok() && cb >= 2 {
+        let len = ((cb as usize) / 2).saturating_sub(1).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..len]);
+        parse_toggle_language_hotkey(Some(&s))
+    } else {
+        parse_toggle_language_hotkey(None)
+    }
+}
+
+/// Build balanced `SendInput` events for the requested Windows language-switch chord with real
+/// hardware scan codes.
+fn build_switch_chord_inputs(chord: SwitchChord) -> [INPUT; 4] {
     let make_key = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
                     flags: KEYBD_EVENT_FLAGS|
      -> INPUT {
@@ -1475,16 +1522,35 @@ fn build_win_space_inputs() -> [INPUT; 4] {
             },
         }
     };
-    [
-        make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
-        make_key(VK_SPACE, KEYBD_EVENT_FLAGS(0)),
-        make_key(VK_SPACE, KEYEVENTF_KEYUP),
-        make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
-    ]
+    match chord {
+        SwitchChord::LeftAltShift => [
+            make_key(VK_LMENU, KEYBD_EVENT_FLAGS(0)),
+            make_key(VK_LSHIFT, KEYBD_EVENT_FLAGS(0)),
+            make_key(VK_LSHIFT, KEYEVENTF_KEYUP),
+            make_key(VK_LMENU, KEYEVENTF_KEYUP),
+        ],
+        SwitchChord::LeftCtrlShift => [
+            make_key(VK_LCONTROL, KEYBD_EVENT_FLAGS(0)),
+            make_key(VK_LSHIFT, KEYBD_EVENT_FLAGS(0)),
+            make_key(VK_LSHIFT, KEYEVENTF_KEYUP),
+            make_key(VK_LCONTROL, KEYEVENTF_KEYUP),
+        ],
+        SwitchChord::WinSpace => [
+            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+            make_key(VK_SPACE, KEYBD_EVENT_FLAGS(0)),
+            make_key(VK_SPACE, KEYEVENTF_KEYUP),
+            make_key(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        ],
+    }
+}
+
+#[cfg(test)]
+fn build_win_space_inputs() -> [INPUT; 4] {
+    build_switch_chord_inputs(SwitchChord::WinSpace)
 }
 
 /// Check whether the user is currently holding any modifier key (`Ctrl`/`Alt`/`Shift`/`Win`)
-/// so synthetic `Win + Space` never collides with an in-progress user chord.
+/// so synthetic switch chords never collide with an in-progress user chord.
 fn are_modifier_keys_held() -> bool {
     unsafe {
         [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
@@ -1493,13 +1559,15 @@ fn are_modifier_keys_held() -> bool {
     }
 }
 
-/// Native Windows 10/11 system input switcher (`Win + Space`), executed on a short background
-/// thread so `InputSwitch.dll` atomically switches `ctfmon.exe`, the active TSF TIP, the
-/// foreground app, AND repaints the taskbar `VIE`/`ENG` indicator immediately in one shot.
-/// Serialized via `WIN_SPACE_IN_FLIGHT`, cancellable during `pre_delay_ms` via
-/// `WIN_SPACE_CANCELLED` (e.g. fast double-click), and gated synchronously on
-/// `are_modifier_keys_held()`.
-fn send_win_space_async_ex(pre_delay_ms: u64, notify_hwnd: Option<HWND>) -> bool {
+/// Native Windows 10/11 system input switcher (`Left Alt + Shift` / `Left Ctrl + Shift` silent
+/// chord by default, or `Win + Space` fallback), executed on a short background thread so
+/// `InputSwitch.dll` atomically switches `ctfmon.exe`, the active TSF TIP, the foreground app,
+/// AND repaints the taskbar `VIE`/`ENG` indicator immediately in one shot.
+fn send_switch_chord_async_ex(
+    chord: SwitchChord,
+    pre_delay_ms: u64,
+    notify_hwnd: Option<HWND>,
+) -> bool {
     if are_modifier_keys_held() {
         return false;
     }
@@ -1512,7 +1580,7 @@ fn send_win_space_async_ex(pre_delay_ms: u64, notify_hwnd: Option<HWND>) -> bool
     WIN_SPACE_CANCELLED.store(false, Ordering::SeqCst);
     let notify_raw = notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
     if thread::Builder::new()
-        .name("ultikey-win-space".to_string())
+        .name("ultikey-lang-switch".to_string())
         .spawn(move || {
             struct InFlightGuard {
                 notify_raw: isize,
@@ -1544,7 +1612,7 @@ fn send_win_space_async_ex(pre_delay_ms: u64, notify_hwnd: Option<HWND>) -> bool
                 if are_modifier_keys_held() {
                     return;
                 }
-                let seq = build_win_space_inputs();
+                let seq = build_switch_chord_inputs(chord);
                 let sz = std::mem::size_of::<INPUT>() as i32;
 
                 let _ = SendInput(&seq[0..1], sz);
@@ -1562,6 +1630,11 @@ fn send_win_space_async_ex(pre_delay_ms: u64, notify_hwnd: Option<HWND>) -> bool
         return false;
     }
     true
+}
+
+#[cfg(test)]
+fn send_win_space_async_ex(pre_delay_ms: u64, notify_hwnd: Option<HWND>) -> bool {
+    send_switch_chord_async_ex(SwitchChord::WinSpace, pre_delay_ms, notify_hwnd)
 }
 
 #[cfg(test)]
@@ -1883,7 +1956,17 @@ fn verify_pending_windows_switch(st: &ThreadLocalTray) {
                 }
             }
         },
-        || send_win_space_async_ex(0, Some(st.hwnd)),
+        || {
+            // Attempt 0 (e.g. deferred click #1 or double-click revert) uses the silent Windows
+            // chord (Left Alt+Shift / Ctrl+Shift) with zero popup; subsequent retry falls back
+            // to Win+Space in case an app swallowed the silent chord.
+            let chord = if attempt == 0 {
+                detect_silent_windows_switch_chord()
+            } else {
+                SwitchChord::WinSpace
+            };
+            send_switch_chord_async_ex(chord, 0, Some(st.hwnd))
+        },
         is_session_profile_vietnamese,
     );
 
@@ -2076,7 +2159,9 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
                 PENDING_RESTORE_AFTER_ELEVATED_HWND.store(0, Ordering::SeqCst);
             }
 
-            let dispatched = send_win_space_async_ex(WIN_SPACE_CLICK_SETTLE_MS, Some(st.hwnd));
+            let primary_chord = detect_silent_windows_switch_chord();
+            let dispatched =
+                send_switch_chord_async_ex(primary_chord, WIN_SPACE_CLICK_SETTLE_MS, Some(st.hwnd));
             if !dispatched && held_elevated {
                 finish_focus_after_win_space(st);
             }
@@ -2087,7 +2172,7 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
                     "ultikey-gui",
                     None,
                     &format!(
-                        "Tray click V/E -> want_vi={want_vi} dispatched={dispatched} held_elevated={held_elevated} layouts={}",
+                        "Tray click V/E -> want_vi={want_vi} chord={primary_chord:?} dispatched={dispatched} held_elevated={held_elevated} layouts={}",
                         hkls.len()
                     ),
                 );
@@ -2098,8 +2183,13 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
             PENDING_SWITCH_TARGET.store(if want_vi { 1 } else { 0 }, Ordering::SeqCst);
             PENDING_SWITCH_ATTEMPTS.store(u32::from(dispatched), Ordering::SeqCst);
             PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
-            PENDING_SWITCH_MAX
-                .store((hkls.len().saturating_sub(1) as u32).clamp(1, 4), Ordering::SeqCst);
+            // Allow 1 Win+Space fallback retry if a silent chord (Alt+Shift / Ctrl+Shift) was
+            // swallowed by an app or disabled by policy, while never overshooting on 2-layout PCs.
+            let extra_fallback = usize::from(primary_chord != SwitchChord::WinSpace);
+            PENDING_SWITCH_MAX.store(
+                (hkls.len().saturating_sub(1).saturating_add(extra_fallback) as u32).clamp(1, 4),
+                Ordering::SeqCst,
+            );
             PENDING_SWITCH_RESTORE_FG.store(true, Ordering::SeqCst);
             let verify_delay_ms = if dispatched {
                 VERIFY_SWITCH_WIN_SPACE_WAIT_MS
@@ -3733,6 +3823,44 @@ mod tests {
                 );
             }
             let _ = DestroyWindow(focus_hwnd);
+        }
+    }
+
+    #[test]
+    fn silent_switch_chord_parser_and_scancodes_cover_all_windows_modes() {
+        assert_eq!(parse_toggle_language_hotkey(None), SwitchChord::LeftAltShift);
+        assert_eq!(
+            parse_toggle_language_hotkey(Some("1")),
+            SwitchChord::LeftAltShift
+        );
+        assert_eq!(
+            parse_toggle_language_hotkey(Some(" 2 ")),
+            SwitchChord::LeftCtrlShift
+        );
+        assert_eq!(
+            parse_toggle_language_hotkey(Some("3")),
+            SwitchChord::WinSpace
+        );
+
+        let alt_shift = build_switch_chord_inputs(SwitchChord::LeftAltShift);
+        let ctrl_shift = build_switch_chord_inputs(SwitchChord::LeftCtrlShift);
+        unsafe {
+            assert_eq!(alt_shift[0].Anonymous.ki.wVk, VK_LMENU);
+            assert_eq!(alt_shift[1].Anonymous.ki.wVk, VK_LSHIFT);
+            assert_eq!(alt_shift[2].Anonymous.ki.wVk, VK_LSHIFT);
+            assert!((alt_shift[2].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
+            assert_eq!(alt_shift[3].Anonymous.ki.wVk, VK_LMENU);
+            assert!((alt_shift[3].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
+            assert!(alt_shift[0].Anonymous.ki.wScan != 0);
+            assert!(alt_shift[1].Anonymous.ki.wScan != 0);
+
+            assert_eq!(ctrl_shift[0].Anonymous.ki.wVk, VK_LCONTROL);
+            assert_eq!(ctrl_shift[1].Anonymous.ki.wVk, VK_LSHIFT);
+            assert_eq!(ctrl_shift[2].Anonymous.ki.wVk, VK_LSHIFT);
+            assert!((ctrl_shift[2].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
+            assert_eq!(ctrl_shift[3].Anonymous.ki.wVk, VK_LCONTROL);
+            assert!((ctrl_shift[3].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
+            assert!(ctrl_shift[0].Anonymous.ki.wScan != 0);
         }
     }
 }
