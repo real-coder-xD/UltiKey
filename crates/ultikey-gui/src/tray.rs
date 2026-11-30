@@ -19,15 +19,16 @@ use ultikey_core::converter::{
 };
 use ultikey_core::logger::{LogLevel, log_line};
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    COLORREF, CloseHandle, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -45,9 +46,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, GUID_TFCAT_TIP_KEYBOARD, ITfDocumentMgr,
     ITfInputProcessorProfileActivationSink, ITfInputProcessorProfileActivationSink_Impl,
-    ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, ITfSource, ITfThreadMgr,
-    TF_INPUTPROCESSORPROFILE, TF_INVALID_COOKIE, TF_IPPMF_ENABLEPROFILE, TF_IPPMF_FORSESSION,
-    TF_IPSINK_FLAG_ACTIVE, TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
+    ITfInputProcessorProfileMgr, ITfSource, ITfThreadMgr, TF_INPUTPROCESSORPROFILE,
+    TF_INVALID_COOKIE, TF_IPSINK_FLAG_ACTIVE,
+};
+#[cfg(test)]
+use windows::Win32::UI::TextServices::{
+    ITfInputProcessorProfiles, TF_IPPMF_ENABLEPROFILE, TF_IPPMF_FORSESSION,
+    TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -72,6 +77,7 @@ pub const WM_TRAY_SHOW_EXISTING: u32 = WM_APP + 52;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 53;
 const WM_TRAY_VE_STATE: u32 = WM_APP + 54;
 const WM_TRAY_TSF_PROFILE_CHANGED: u32 = WM_APP + 55;
+const WM_TRAY_WIN_SPACE_DONE: u32 = WM_APP + 56;
 
 const TRAY_UID: u32 = 0x554B;
 const TIMER_TRAY_RETRY: usize = 1;
@@ -79,12 +85,15 @@ const TIMER_CFG_POLL: usize = 2;
 const TIMER_VE_POLL: usize = 3;
 const TIMER_VERIFY_SWITCH: usize = 5;
 const VERIFY_SWITCH_BUSY_RETRY_MS: u32 = 100;
-const VERIFY_SWITCH_WIN_SPACE_WAIT_MS: u32 = 350;
+const VERIFY_SWITCH_WIN_SPACE_WAIT_MS: u32 = 300;
+const WIN_SPACE_CLICK_SETTLE_MS: u64 = 25;
 const MAX_VERIFY_BUSY_DEFERS: u32 = 15;
 const MAX_TRAY_RETRIES: u32 = 60;
 const LANGID_VIETNAMESE: u16 = 0x042A;
 const LANGID_ENGLISH_US: u16 = 0x0409;
+#[allow(dead_code)]
 const CLSID_ULTIKEY_TEXT_SERVICE: GUID = GUID::from_u128(0xB9E47A10_6C21_4F3A_9D82_1A4E55F80C01);
+#[allow(dead_code)]
 const GUID_ULTIKEY_PROFILE: GUID = GUID::from_u128(0xB9E47A10_6C21_4F3A_9D82_1A4E55F80C02);
 const HK_CLIP_AUTO_UNICODE: i32 = 1;
 const HK_CLIP_STRIP_ACCENTS: i32 = 2;
@@ -115,6 +124,11 @@ static PER_APP_DISABLED_PID: AtomicU32 = AtomicU32::new(0);
 static IN_SELF_ACTIVATE: AtomicBool = AtomicBool::new(false);
 /// Guard preventing overlapping `Win + Space` SendInput threads from interleaving keystrokes.
 static WIN_SPACE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Set on `WM_LBUTTONDBLCLK` so an in-settle click #1 `Win + Space` aborts before sending keys.
+static WIN_SPACE_CANCELLED: AtomicBool = AtomicBool::new(false);
+/// Elevated desktop window to restore foreground to AFTER `Win + Space` finishes on Medium-Integrity
+/// `focus_hwnd` (prevents UIPI from blocking `SendInput` when the user was in an Admin window).
+static PENDING_RESTORE_AFTER_ELEVATED_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Full pre-click state snapshot so a double-click (`WM_LBUTTONDBLCLK`) cleanly reverts every
 /// side-effect of click #1 (language switch, `cfg.enabled`, `app_states.json`, per-app PID).
@@ -245,6 +259,7 @@ impl ITfInputProcessorProfileActivationSink_Impl for TrayProfileSink_Impl {
 
 struct TrayTsfSession {
     thread_mgr: ITfThreadMgr,
+    #[allow(dead_code)]
     doc_mgr: Option<ITfDocumentMgr>,
     profile_mgr: ITfInputProcessorProfileMgr,
     sink_cookie: u32,
@@ -297,6 +312,7 @@ impl TrayTsfSession {
         }
     }
 
+    #[cfg(test)]
     fn focus_document(&self) {
         if let Some(ref dm) = self.doc_mgr {
             unsafe {
@@ -305,6 +321,7 @@ impl TrayTsfSession {
         }
     }
 
+    #[cfg(test)]
     fn select_profile(
         &self,
         to_vietnamese: bool,
@@ -358,6 +375,7 @@ impl TrayTsfSession {
         }
     }
 
+    #[cfg(test)]
     fn activate_profile(&self, to_vietnamese: bool, target_hkl: Option<HKL>) -> bool {
         struct SelfActivateGuard;
         impl Drop for SelfActivateGuard {
@@ -1306,6 +1324,7 @@ fn post_lang_change_request_to_window(hwnd: HWND, target_hkl: HKL) -> bool {
 /// via Windows' tray-click foreground grant), activate the target TSF profile at the session level,
 /// run `handoff` WHILE `focus_hwnd` still owns foreground rights (so `SetForegroundWindow` to a
 /// desktop app or UltiKey Settings succeeds reliably), and THEN hide `focus_hwnd`.
+#[cfg(test)]
 fn activate_tsf_profile_with_handoff<F>(
     st: &ThreadLocalTray,
     to_vietnamese: bool,
@@ -1342,21 +1361,77 @@ where
     ok
 }
 
-fn activate_tsf_profile_with_focus(
-    st: &ThreadLocalTray,
-    to_vietnamese: bool,
-    target_hkl: Option<HKL>,
-    restore_hwnd: Option<HWND>,
-) -> bool {
-    activate_tsf_profile_with_handoff(st, to_vietnamese, target_hkl, || {
-        if let Some(lh) = restore_hwnd
-            && unsafe { IsWindow(Some(lh)).as_bool() }
-        {
+/// Check whether the process owning `hwnd` is elevated (High Integrity / Administrator).
+/// If querying the process or token fails (e.g. `ERROR_ACCESS_DENIED`), conservatively treats
+/// the window as elevated so we never focus a higher-integrity window before `SendInput` (UIPI).
+fn is_window_elevated(hwnd: HWND) -> bool {
+    let pid = get_window_pid(hwnd);
+    if pid == 0 {
+        return false;
+    }
+    if pid == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+    unsafe {
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
+        let mut token = HANDLE::default();
+        if OpenProcessToken(hproc, TOKEN_QUERY, &mut token).is_err() {
+            let _ = CloseHandle(hproc);
+            return true;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        let _ = CloseHandle(hproc);
+        if !ok {
+            return true;
+        }
+        elev.TokenIsElevated != 0
+    }
+}
+
+/// Hold our invisible Medium-Integrity `focus_hwnd` in the foreground so `SendInput(Win + Space)`
+/// is never blocked by UIPI when the user's previous app was elevated (Admin) or bare Desktop.
+fn hold_medium_integrity_focus_for_win_space(st: &ThreadLocalTray) {
+    let have_helper = !st.focus_hwnd.0.is_null() && unsafe { IsWindow(Some(st.focus_hwnd)).as_bool() };
+    if have_helper {
+        unsafe {
+            let _ = ShowWindow(st.focus_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(st.focus_hwnd);
+        }
+    }
+}
+
+/// Complete foreground handoff after `Win + Space` finishes on an elevated/Desktop target:
+/// restore focus to `PENDING_RESTORE_AFTER_ELEVATED_HWND` (unless Settings is open), then hide `focus_hwnd`.
+fn finish_focus_after_win_space(st: &ThreadLocalTray) {
+    let restore_raw = PENDING_RESTORE_AFTER_ELEVATED_HWND.swap(0, Ordering::SeqCst);
+    let allow_restore = PENDING_SWITCH_RESTORE_FG.load(Ordering::SeqCst);
+    let fg = unsafe { GetForegroundWindow() };
+    let gui_is_fg = find_gui_hwnd().is_some_and(|gh| gh == fg);
+    if restore_raw != 0 && allow_restore && !gui_is_fg {
+        let lh = HWND(restore_raw as *mut _);
+        if unsafe { IsWindow(Some(lh)).as_bool() } {
             unsafe {
                 let _ = SetForegroundWindow(lh);
             }
         }
-    })
+    }
+    if !st.focus_hwnd.0.is_null() && unsafe { IsWindow(Some(st.focus_hwnd)).as_bool() } {
+        unsafe {
+            let _ = ShowWindow(st.focus_hwnd, SW_HIDE);
+        }
+    }
 }
 
 /// Hand foreground focus cleanly back to `target_hwnd` by briefly taking foreground on `focus_hwnd`
@@ -1418,12 +1493,13 @@ fn are_modifier_keys_held() -> bool {
     }
 }
 
-/// Native Windows 10/11 system input switcher fallback (`Win + Space`), executed on a short
-/// background thread ONLY when Tier 1 TSF `ActivateProfile` did not flip a per-window/Admin/UWP
-/// target. Serialized via `WIN_SPACE_IN_FLIGHT` so overlapping calls never interleave `VK_LWIN`,
-/// and gated synchronously on `are_modifier_keys_held()` so held modifiers defer cleanly instead
-/// of silently consuming a verification attempt.
-fn send_win_space_async() -> bool {
+/// Native Windows 10/11 system input switcher (`Win + Space`), executed on a short background
+/// thread so `InputSwitch.dll` atomically switches `ctfmon.exe`, the active TSF TIP, the
+/// foreground app, AND repaints the taskbar `VIE`/`ENG` indicator immediately in one shot.
+/// Serialized via `WIN_SPACE_IN_FLIGHT`, cancellable during `pre_delay_ms` via
+/// `WIN_SPACE_CANCELLED` (e.g. fast double-click), and gated synchronously on
+/// `are_modifier_keys_held()`.
+fn send_win_space_async_ex(pre_delay_ms: u64, notify_hwnd: Option<HWND>) -> bool {
     if are_modifier_keys_held() {
         return false;
     }
@@ -1433,18 +1509,38 @@ fn send_win_space_async() -> bool {
     {
         return false;
     }
+    WIN_SPACE_CANCELLED.store(false, Ordering::SeqCst);
+    let notify_raw = notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
     if thread::Builder::new()
         .name("ultikey-win-space".to_string())
-        .spawn(|| {
-            struct InFlightGuard;
+        .spawn(move || {
+            struct InFlightGuard {
+                notify_raw: isize,
+            }
             impl Drop for InFlightGuard {
                 fn drop(&mut self) {
                     WIN_SPACE_IN_FLIGHT.store(false, Ordering::SeqCst);
+                    if self.notify_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(self.notify_raw as *mut _)),
+                                WM_TRAY_WIN_SPACE_DONE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                 }
             }
-            let _guard = InFlightGuard;
+            let _guard = InFlightGuard { notify_raw };
+            if pre_delay_ms > 0 {
+                thread::sleep(std::time::Duration::from_millis(pre_delay_ms));
+            }
+            if WIN_SPACE_CANCELLED.load(Ordering::SeqCst) {
+                return;
+            }
             unsafe {
-                // Re-check inside worker in case a modifier was pressed during thread startup
+                // Re-check inside worker in case a modifier was pressed during settle/startup
                 if are_modifier_keys_held() {
                     return;
                 }
@@ -1452,11 +1548,11 @@ fn send_win_space_async() -> bool {
                 let sz = std::mem::size_of::<INPUT>() as i32;
 
                 let _ = SendInput(&seq[0..1], sz);
-                thread::sleep(std::time::Duration::from_millis(18));
+                thread::sleep(std::time::Duration::from_millis(15));
                 let _ = SendInput(&seq[1..2], sz);
-                thread::sleep(std::time::Duration::from_millis(25));
+                thread::sleep(std::time::Duration::from_millis(20));
                 let _ = SendInput(&seq[2..3], sz);
-                thread::sleep(std::time::Duration::from_millis(25));
+                thread::sleep(std::time::Duration::from_millis(20));
                 let _ = SendInput(&seq[3..4], sz);
             }
         })
@@ -1466,6 +1562,11 @@ fn send_win_space_async() -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+fn send_win_space_async() -> bool {
+    send_win_space_async_ex(0, None)
 }
 
 fn is_session_profile_vietnamese() -> Option<bool> {
@@ -1771,14 +1872,18 @@ fn verify_pending_windows_switch(st: &ThreadLocalTray) {
             win_space_busy,
         },
         || {
-            // Best-effort restore foreground so Win+Space applies to the user's app
-            if let Some(lh) = last_hwnd {
+            // Best-effort restore foreground for non-elevated apps so Win+Space applies cleanly
+            // without UIPI blocking SendInput on Administrator windows.
+            if let Some(lh) = last_hwnd
+                && !is_bare_desktop_class(&get_window_class_name(lh))
+                && !is_window_elevated(lh)
+            {
                 unsafe {
                     let _ = SetForegroundWindow(lh);
                 }
             }
         },
-        send_win_space_async,
+        || send_win_space_async_ex(0, Some(st.hwnd)),
         is_session_profile_vietnamese,
     );
 
@@ -1886,21 +1991,23 @@ fn save_cfg_enabled_state(st: &ThreadLocalTray, enabled: bool, reload_disk_first
     }
 }
 
-/// Unified 1-click V <-> E toggle: runs synchronously inside `WM_LBUTTONUP` (zero 180ms lag,
-/// preserving Windows' tray-click foreground grant), switches Windows' actual TSF input profile
-/// (`VIE - UltiKey` <-> `ENG`) with brief invisible focus handoff, and verifies real external HKL
-/// without bogus `WM_INPUTLANGCHANGEREQUEST` poisoning.
+/// Unified 1-click V <-> E toggle: directly triggers Windows' native `Win + Space` input switcher
+/// (`InputSwitch.dll`) instead of calling `ActivateProfile` beforehand (which only mutated `ctfmon`'s
+/// deferred session default without repainting the Windows 10 taskbar until the user clicked elsewhere).
+/// Non-elevated apps receive foreground first so cursor focus returns immediately and per-window mode
+/// works; elevated (Admin) apps stay behind Medium-Integrity `focus_hwnd` during `SendInput` (UIPI-safe)
+/// and regain focus on `WM_TRAY_WIN_SPACE_DONE`.
 fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
     let currently_vi = LAST_SHOWN_IS_VI.load(Ordering::SeqCst);
     let want_vi = !currently_vi;
     let was_hkl_vi = ACTIVE_HKL_IS_VI.load(Ordering::SeqCst);
     let was_ve_vi = ACTIVE_VE_IS_VI.load(Ordering::SeqCst);
     let was_per_app_disabled_pid = PER_APP_DISABLED_PID.load(Ordering::SeqCst);
-    let was_cfg_enabled = st
+    let (was_cfg_enabled, debug_log) = st
         .shared_cfg
         .lock()
-        .map(|g| g.enabled)
-        .unwrap_or(true);
+        .map(|g| (g.enabled, g.debug_log))
+        .unwrap_or((true, false));
 
     let last_hwnd = last_valid_desktop_hwnd();
     let mut app_state_undo: Option<(String, Option<bool>)> = None;
@@ -1929,13 +2036,12 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
     let target_hkl = pick_target_hkl(&hkls, want_vi);
     let mut did_switch_windows = false;
 
-    if hkls.len() >= 2
-        && let Some(hkl) = target_hkl
-    {
+    if hkls.len() >= 2 && target_hkl.is_some() {
         // Fast-path: Windows is ALREADY on VIE and we only lifted a per-app/global pause.
         if want_vi && read_external_window_is_vi() == Some(true) {
             PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
             PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
+            PENDING_RESTORE_AFTER_ELEVATED_HWND.store(0, Ordering::SeqCst);
             unsafe {
                 let _ = KillTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH);
             }
@@ -1943,20 +2049,65 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
             ACTIVE_HKL_IS_VI.store(true, Ordering::SeqCst);
             ACTIVE_VE_IS_VI.store(true, Ordering::SeqCst);
         } else {
-            // Tier 1: Focused TSF session activation (zero popup, updates taskbar & ctfmon)
             did_switch_windows = true;
-            let _ = activate_tsf_profile_with_focus(st, want_vi, Some(hkl), last_hwnd);
+            let mut held_elevated = false;
+            if let Some(lh) = last_hwnd {
+                let cls = get_window_class_name(lh);
+                if !is_bare_desktop_class(&cls) && !is_window_elevated(lh) {
+                    // Normal Medium-Integrity app: hand focus back immediately so cursor stays
+                    // in the user's app and Win+Space updates app + ctfmon + taskbar atomically.
+                    PENDING_RESTORE_AFTER_ELEVATED_HWND.store(0, Ordering::SeqCst);
+                    handoff_foreground_to(st, Some(lh));
+                } else {
+                    // Elevated (Admin) app or bare Desktop: keep Medium-Integrity focus during
+                    // SendInput so UIPI never blocks Win+Space, then restore focus on completion.
+                    held_elevated = true;
+                    PENDING_RESTORE_AFTER_ELEVATED_HWND.store(
+                        if is_bare_desktop_class(&cls) {
+                            0
+                        } else {
+                            lh.0 as isize
+                        },
+                        Ordering::SeqCst,
+                    );
+                    hold_medium_integrity_focus_for_win_space(st);
+                }
+            } else {
+                PENDING_RESTORE_AFTER_ELEVATED_HWND.store(0, Ordering::SeqCst);
+            }
+
+            let dispatched = send_win_space_async_ex(WIN_SPACE_CLICK_SETTLE_MS, Some(st.hwnd));
+            if !dispatched && held_elevated {
+                finish_focus_after_win_space(st);
+            }
+
+            if debug_log {
+                log_line(
+                    LogLevel::Info,
+                    "ultikey-gui",
+                    None,
+                    &format!(
+                        "Tray click V/E -> want_vi={want_vi} dispatched={dispatched} held_elevated={held_elevated} layouts={}",
+                        hkls.len()
+                    ),
+                );
+            }
 
             ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
             ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
             PENDING_SWITCH_TARGET.store(if want_vi { 1 } else { 0 }, Ordering::SeqCst);
-            PENDING_SWITCH_ATTEMPTS.store(0, Ordering::SeqCst);
+            PENDING_SWITCH_ATTEMPTS.store(u32::from(dispatched), Ordering::SeqCst);
             PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
             PENDING_SWITCH_MAX
                 .store((hkls.len().saturating_sub(1) as u32).clamp(1, 4), Ordering::SeqCst);
             PENDING_SWITCH_RESTORE_FG.store(true, Ordering::SeqCst);
+            let verify_delay_ms = if dispatched {
+                VERIFY_SWITCH_WIN_SPACE_WAIT_MS
+            } else {
+                VERIFY_SWITCH_BUSY_RETRY_MS
+            };
             unsafe {
-                let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, 240, None);
+                let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, verify_delay_ms, None);
             }
         }
     } else {
@@ -1991,9 +2142,12 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
 
 /// Revert every side-effect of click #1 (language switch, `cfg.enabled`, `app_states.json`,
 /// per-app PID) if the user immediately completed a double-click to open settings.
-/// When `handoff_to_gui` is `true` and TSF focus helper was used, hands foreground directly to
-/// Settings BEFORE hiding `focus_hwnd` and returns `true` so the caller does not show it twice.
+/// Cancels any pre-settle `Win + Space` before keys are sent, hands foreground directly to
+/// Settings BEFORE hiding `focus_hwnd`, and arms verification (`PENDING_SWITCH_RESTORE_FG = false`)
+/// to revert Windows language via `Win + Space` only if click #1 already committed.
 fn revert_recent_single_click_on_dblclk(st: &ThreadLocalTray, handoff_to_gui: bool) -> bool {
+    WIN_SPACE_CANCELLED.store(true, Ordering::SeqCst);
+    PENDING_RESTORE_AFTER_ELEVATED_HWND.store(0, Ordering::SeqCst);
     unsafe {
         let _ = KillTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH);
     }
@@ -2015,42 +2169,36 @@ fn revert_recent_single_click_on_dblclk(st: &ThreadLocalTray, handoff_to_gui: bo
     save_cfg_enabled_state(st, snap.was_cfg_enabled, false);
     PER_APP_DISABLED_PID.store(snap.was_per_app_disabled_pid, Ordering::SeqCst);
 
-    let hkls = list_installed_hkls();
     let mut gui_shown = false;
+    if handoff_to_gui {
+        show_gui_window(st);
+        gui_shown = true;
+    }
+    if !st.focus_hwnd.0.is_null() && unsafe { IsWindow(Some(st.focus_hwnd)).as_bool() } {
+        unsafe {
+            let _ = ShowWindow(st.focus_hwnd, SW_HIDE);
+        }
+    }
+
+    let hkls = list_installed_hkls();
+    ACTIVE_HKL_IS_VI.store(snap.was_hkl_vi, Ordering::SeqCst);
+    ACTIVE_VE_IS_VI.store(snap.was_ve_vi, Ordering::SeqCst);
     if snap.did_switch_windows
         && hkls.len() >= 2
-        && let Some(hkl) = pick_target_hkl(&hkls, snap.was_hkl_vi)
+        && pick_target_hkl(&hkls, snap.was_hkl_vi).is_some()
     {
-        let mut external_after: Option<bool> = None;
-        let _ = activate_tsf_profile_with_handoff(st, snap.was_hkl_vi, Some(hkl), || {
-            // Read the previous desktop app's layout while `focus_hwnd` (ignored by
-            // `read_external_window_is_vi`) is foreground, THEN hand foreground directly to
-            // Settings BEFORE hiding `focus_hwnd` so our tray-click foreground lock is preserved.
-            external_after = read_external_window_is_vi();
-            if handoff_to_gui {
-                show_gui_window(st);
-                gui_shown = true;
-            }
-        });
-        ACTIVE_HKL_IS_VI.store(snap.was_hkl_vi, Ordering::SeqCst);
-        ACTIVE_VE_IS_VI.store(snap.was_ve_vi, Ordering::SeqCst);
-        // Arm verification in case Tier 2 (`Win+Space`) already fired on a slower double-click.
-        // Keep `PENDING_SWITCH_RESTORE_FG = false` so verification never steals focus away from
-        // the Settings window opened right after this revert.
-        if external_after != Some(snap.was_hkl_vi) {
-            PENDING_SWITCH_TARGET.store(if snap.was_hkl_vi { 1 } else { 0 }, Ordering::SeqCst);
-            PENDING_SWITCH_ATTEMPTS.store(0, Ordering::SeqCst);
-            PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
-            PENDING_SWITCH_MAX
-                .store((hkls.len().saturating_sub(1) as u32).clamp(1, 4), Ordering::SeqCst);
-            PENDING_SWITCH_RESTORE_FG.store(false, Ordering::SeqCst);
-            unsafe {
-                let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, 240, None);
-            }
+        // Wait ~120ms for any in-flight click #1 tap to settle (or cancel cleanly); if Windows
+        // actually flipped, `verify_pending_windows_switch` will issue 1 revert `Win+Space` tap
+        // WITHOUT stealing focus from the Settings window (`PENDING_SWITCH_RESTORE_FG == false`).
+        PENDING_SWITCH_TARGET.store(if snap.was_hkl_vi { 1 } else { 0 }, Ordering::SeqCst);
+        PENDING_SWITCH_ATTEMPTS.store(0, Ordering::SeqCst);
+        PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
+        PENDING_SWITCH_MAX
+            .store((hkls.len().saturating_sub(1) as u32).clamp(1, 4), Ordering::SeqCst);
+        PENDING_SWITCH_RESTORE_FG.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = SetTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH, 120, None);
         }
-    } else {
-        ACTIVE_HKL_IS_VI.store(snap.was_hkl_vi, Ordering::SeqCst);
-        ACTIVE_VE_IS_VI.store(snap.was_ve_vi, Ordering::SeqCst);
     }
     let _ = snap.was_vi;
     apply_tray_icon(st, false);
@@ -2264,6 +2412,12 @@ unsafe extern "system" fn tray_wndproc(
             }
             LRESULT(0)
         }
+        WM_TRAY_WIN_SPACE_DONE => {
+            if let Some(st) = snapshot_tray() {
+                finish_focus_after_win_space(&st);
+            }
+            LRESULT(0)
+        }
         WM_TRAY_TSF_PROFILE_CHANGED => {
             let is_vi = wparam.0 != 0;
             let pending = PENDING_SWITCH_TARGET.load(Ordering::SeqCst);
@@ -2272,9 +2426,20 @@ unsafe extern "system" fn tray_wndproc(
             } else {
                 None
             };
+            let confirmed_no_hkl = pending != -1
+                && external_is_vi.is_none()
+                && PENDING_SWITCH_ATTEMPTS.load(Ordering::SeqCst) >= 1
+                && (pending == 1) == is_vi;
             match evaluate_tsf_profile_change(pending, is_vi, external_is_vi) {
                 PendingTsfProfileAction::ApplyExternal => {}
                 PendingTsfProfileAction::ConfirmPending => {
+                    PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
+                    PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_VERIFY_SWITCH);
+                    }
+                }
+                PendingTsfProfileAction::KeepWaiting if confirmed_no_hkl => {
                     PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
                     PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
                     unsafe {
@@ -3517,6 +3682,57 @@ mod tests {
                 !visible_after,
                 "focus_hwnd must be hidden after handoff completes"
             );
+        }
+    }
+
+    #[test]
+    fn elevation_check_and_win_space_cancel_guard_work_cleanly() {
+        use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+
+        // Null HWND is never elevated
+        assert!(!is_window_elevated(HWND::default()));
+
+        unsafe {
+            let hmod = GetModuleHandleW(None).unwrap();
+            let hinst: HINSTANCE = hmod.into();
+            let focus_hwnd =
+                create_focus_helper_window(hinst).expect("focus helper window must be created");
+            // Our own process window returns false (same integrity level)
+            assert!(!is_window_elevated(focus_hwnd));
+
+            // Launch send_win_space_async_ex with a 120ms settle delay and immediately cancel it
+            // (simulating fast double-click): worker MUST abort before sending any keystrokes and
+            // MUST post WM_TRAY_WIN_SPACE_DONE + release WIN_SPACE_IN_FLIGHT.
+            if !are_modifier_keys_held() {
+                assert!(send_win_space_async_ex(120, Some(focus_hwnd)));
+                WIN_SPACE_CANCELLED.store(true, Ordering::SeqCst);
+
+                let mut saw_done = false;
+                let mut msg = MSG::default();
+                for _ in 0..40 {
+                    while PeekMessageW(
+                        &mut msg,
+                        Some(focus_hwnd),
+                        WM_TRAY_WIN_SPACE_DONE,
+                        WM_TRAY_WIN_SPACE_DONE,
+                        PM_REMOVE,
+                    )
+                    .as_bool()
+                    {
+                        saw_done = true;
+                    }
+                    if saw_done && !WIN_SPACE_IN_FLIGHT.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(saw_done, "WM_TRAY_WIN_SPACE_DONE must be posted on exit");
+                assert!(
+                    !WIN_SPACE_IN_FLIGHT.load(Ordering::SeqCst),
+                    "WIN_SPACE_IN_FLIGHT must be cleared on cancel"
+                );
+            }
+            let _ = DestroyWindow(focus_hwnd);
         }
     }
 }
