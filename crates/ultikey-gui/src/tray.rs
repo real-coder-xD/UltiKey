@@ -89,6 +89,12 @@ const TIMER_TRAY_RETRY: usize = 1;
 const TIMER_CFG_POLL: usize = 2;
 const TIMER_VE_POLL: usize = 3;
 const TIMER_VERIFY_SWITCH: usize = 5;
+const TIMER_SWITCHER_UNCLOAK: usize = 6;
+/// How long the Windows input-switcher popup stays cloaked after a tray-driven switch chord.
+const SWITCHER_SUPPRESS_MS: u32 = 900;
+const SWITCHER_UNCLOAK_RECHECK_MS: u32 = 200;
+const SWITCHER_UNCLOAK_MAX_EXTENSIONS: u32 = 10;
+const INPUT_SWITCHER_POPUP_CLASS: &str = "Shell_InputSwitchTopLevelWindow";
 const VERIFY_SWITCH_BUSY_RETRY_MS: u32 = 100;
 const VERIFY_SWITCH_WIN_SPACE_WAIT_MS: u32 = 300;
 const WIN_SPACE_CLICK_SETTLE_MS: u64 = 25;
@@ -1629,6 +1635,249 @@ fn are_modifier_keys_held() -> bool {
     }
 }
 
+/// Saved state of one cloaked `Shell_InputSwitchTopLevelWindow` so it can be restored exactly.
+#[derive(Debug, Clone, Copy)]
+struct CloakedSwitcher {
+    hwnd_raw: isize,
+    orig_exstyle: isize,
+    added_layered: bool,
+    /// `(color key, alpha, flags)` if the window was already layered via `SetLayeredWindowAttributes`.
+    orig_attrs: Option<(u32, u8, u32)>,
+    /// Original window rect `(x, y)` if we moved it off-screen.
+    moved_from: Option<(i32, i32)>,
+}
+
+static SWITCHER_SUPPRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SWITCHER_UNCLOAK_EXTENSIONS: AtomicU32 = AtomicU32::new(0);
+static SWITCHER_HOOK: AtomicIsize = AtomicIsize::new(0);
+static SWITCHER_CLOAKED: Mutex<Vec<CloakedSwitcher>> = Mutex::new(Vec::new());
+
+/// Make the Windows input-switcher popup fully transparent (layered alpha 0) for the duration of
+/// a tray-driven switch. The window keeps its internal state (InputSwitch still hides it itself);
+/// only its pixels are suppressed, so no flash reaches the screen.
+fn cloak_switcher_window(h: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+        SetWindowLongPtrW,
+    };
+    if h.0.is_null() || unsafe { !IsWindow(Some(h)).as_bool() } {
+        return;
+    }
+    let Ok(mut list) = SWITCHER_CLOAKED.lock() else {
+        return;
+    };
+    if list.iter().any(|c| c.hwnd_raw == h.0 as isize) {
+        return;
+    }
+    let orig_exstyle = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+    let had_layered = (orig_exstyle as u32 & WS_EX_LAYERED.0) != 0;
+    let mut orig_attrs = None;
+    if had_layered {
+        let mut key = COLORREF(0);
+        let mut alpha = 0u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if unsafe {
+            GetLayeredWindowAttributes(h, Some(&mut key), Some(&mut alpha), Some(&mut flags))
+        }
+        .is_ok()
+        {
+            orig_attrs = Some((key.0, alpha, flags.0));
+        }
+    } else {
+        unsafe {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, orig_exstyle | WS_EX_LAYERED.0 as isize);
+        }
+    }
+    let ok = unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA) }.is_ok();
+    if !ok {
+        if !had_layered {
+            unsafe {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, orig_exstyle);
+            }
+        }
+        // Per-pixel (UpdateLayeredWindow) surface: fall back to off-screen placement only.
+        list.push(CloakedSwitcher {
+            hwnd_raw: h.0 as isize,
+            orig_exstyle,
+            added_layered: false,
+            orig_attrs: None,
+            moved_from: None,
+        });
+        drop(list);
+        move_switcher_offscreen(h);
+        return;
+    }
+    list.push(CloakedSwitcher {
+        hwnd_raw: h.0 as isize,
+        orig_exstyle,
+        added_layered: !had_layered,
+        orig_attrs,
+        moved_from: None,
+    });
+}
+
+/// Secondary guard: park the popup off-screen (position restored on uncloak).
+fn move_switcher_offscreen(h: HWND) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+    let Ok(mut list) = SWITCHER_CLOAKED.lock() else {
+        return;
+    };
+    let Some(entry) = list.iter_mut().find(|c| c.hwnd_raw == h.0 as isize) else {
+        return;
+    };
+    if entry.moved_from.is_some() {
+        return;
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(h, &mut rc) }.is_err() {
+        return;
+    }
+    if rc.left <= -30000 {
+        return;
+    }
+    entry.moved_from = Some((rc.left, rc.top));
+    unsafe {
+        let _ = SetWindowPos(
+            h,
+            None,
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+fn find_switcher_windows() -> Vec<HWND> {
+    let cls = to_wide_null(INPUT_SWITCHER_POPUP_CLASS);
+    let mut out = Vec::new();
+    let mut after: Option<HWND> = None;
+    for _ in 0..8 {
+        let next = unsafe { FindWindowExW(None, after, PCWSTR(cls.as_ptr()), PCWSTR::null()) };
+        match next {
+            Ok(h) if !h.0.is_null() => {
+                out.push(h);
+                after = Some(h);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+unsafe extern "system" fn switcher_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW};
+    if !SWITCHER_SUPPRESS_ACTIVE.load(Ordering::SeqCst) || id_object != 0 || hwnd.0.is_null() {
+        return;
+    }
+    if event != EVENT_OBJECT_CREATE && event != EVENT_OBJECT_SHOW {
+        return;
+    }
+    if get_window_class_name(hwnd) != INPUT_SWITCHER_POPUP_CLASS {
+        return;
+    }
+    cloak_switcher_window(hwnd);
+    if event == EVENT_OBJECT_SHOW {
+        move_switcher_offscreen(hwnd);
+    }
+}
+
+/// Arm popup suppression right before a synthetic switch chord is sent from the tray thread.
+fn arm_switcher_suppression(timer_hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW};
+    SWITCHER_SUPPRESS_ACTIVE.store(true, Ordering::SeqCst);
+    SWITCHER_UNCLOAK_EXTENSIONS.store(0, Ordering::SeqCst);
+    if SWITCHER_HOOK.load(Ordering::SeqCst) == 0 {
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_CREATE,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(switcher_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        SWITCHER_HOOK.store(hook.0 as isize, Ordering::SeqCst);
+    }
+    for h in find_switcher_windows() {
+        cloak_switcher_window(h);
+    }
+    unsafe {
+        let _ = SetTimer(Some(timer_hwnd), TIMER_SWITCHER_UNCLOAK, SWITCHER_SUPPRESS_MS, None);
+    }
+}
+
+/// Restore every cloaked popup. Without `force`, waits (returns `false`) while any is still visible
+/// so restoring alpha never reveals a popup mid-animation.
+fn release_switcher_suppression(force: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, SWP_ASYNCWINDOWPOS,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    };
+    let Ok(mut list) = SWITCHER_CLOAKED.lock() else {
+        return true;
+    };
+    if !force
+        && list.iter().any(|c| {
+            let h = HWND(c.hwnd_raw as *mut _);
+            unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() }
+        })
+    {
+        return false;
+    }
+    SWITCHER_SUPPRESS_ACTIVE.store(false, Ordering::SeqCst);
+    let hook_raw = SWITCHER_HOOK.swap(0, Ordering::SeqCst);
+    if hook_raw != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(hook_raw as *mut _));
+        }
+    }
+    for c in list.drain(..) {
+        let h = HWND(c.hwnd_raw as *mut _);
+        if unsafe { !IsWindow(Some(h)).as_bool() } {
+            continue;
+        }
+        unsafe {
+            if let Some((x, y)) = c.moved_from {
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
+            if c.added_layered {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, c.orig_exstyle);
+            } else if let Some((key, alpha, flags)) = c.orig_attrs {
+                let _ = SetLayeredWindowAttributes(
+                    h,
+                    COLORREF(key),
+                    alpha,
+                    LAYERED_WINDOW_ATTRIBUTES_FLAGS(flags),
+                );
+            }
+        }
+    }
+    true
+}
+
 /// Native Windows 10/11 system input switcher (`Left Alt + Shift` / `Left Ctrl + Shift` silent
 /// chord by default, or `Win + Space` fallback), executed on a short background thread so
 /// `InputSwitch.dll` atomically switches `ctfmon.exe`, the active TSF TIP, the foreground app,
@@ -1648,6 +1897,10 @@ fn send_switch_chord_async_ex(
         return false;
     }
     WIN_SPACE_CANCELLED.store(false, Ordering::SeqCst);
+    if let Some(h) = notify_hwnd {
+        // Cloak Shell_InputSwitchTopLevelWindow BEFORE any key reaches InputSwitch.dll.
+        arm_switcher_suppression(h);
+    }
     let notify_raw = notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
     if thread::Builder::new()
         .name("ultikey-lang-switch".to_string())
@@ -2664,7 +2917,25 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_VERIFY_SWITCH {
+            if wparam.0 == TIMER_SWITCHER_UNCLOAK {
+                let ext = SWITCHER_UNCLOAK_EXTENSIONS.fetch_add(1, Ordering::SeqCst);
+                let force = ext >= SWITCHER_UNCLOAK_MAX_EXTENSIONS;
+                let in_flight = WIN_SPACE_IN_FLIGHT.load(Ordering::SeqCst);
+                if (!in_flight || force) && release_switcher_suppression(force) {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_SWITCHER_UNCLOAK);
+                    }
+                } else {
+                    unsafe {
+                        let _ = SetTimer(
+                            Some(hwnd),
+                            TIMER_SWITCHER_UNCLOAK,
+                            SWITCHER_UNCLOAK_RECHECK_MS,
+                            None,
+                        );
+                    }
+                }
+            } else if wparam.0 == TIMER_VERIFY_SWITCH {
                 if let Some(st) = snapshot_tray() {
                     verify_pending_windows_switch(&st);
                 }
@@ -2715,7 +2986,9 @@ unsafe extern "system" fn tray_wndproc(
                 let _ = KillTimer(Some(hwnd), TIMER_CFG_POLL);
                 let _ = KillTimer(Some(hwnd), TIMER_VE_POLL);
                 let _ = KillTimer(Some(hwnd), TIMER_VERIFY_SWITCH);
+                let _ = KillTimer(Some(hwnd), TIMER_SWITCHER_UNCLOAK);
             }
+            release_switcher_suppression(true);
             tray_flyout::destroy_flyout();
             if let Ok(mut guard) = TRAY_CTX.lock()
                 && let Some(st) = guard.take()
