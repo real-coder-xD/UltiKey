@@ -810,11 +810,11 @@ fn unregister_global_hotkeys(hwnd: HWND) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Per-app toggle hotkey (Alt+Z etc.) while Windows is on ENG.
-// The TSF TIP handles the hotkey only when the VIE layout is active; once the tray switched
-// Windows to ENG the TIP is unloaded and Alt+Z would go nowhere. A low-level keyboard hook in the
-// tray process catches the hotkey ONLY when the foreground thread is NOT on Vietnamese and turns
-// it into a tray V switch. On VIE the key passes through untouched to the TSF preserved key.
+// Global V/E toggle hotkey (Alt+Z / Ctrl+Alt+Z / Ctrl+Shift+Z) synchronized with Windows VIE/ENG.
+// A low-level keyboard hook in the tray process catches the configured hotkey on BOTH VIE and ENG
+// (before the TSF TIP sees it), swallows the key + key-up + auto-repeat, defuses Alt menu bar
+// activation, and runs the same native Windows switch as clicking the tray icon — keeping the
+// tray `V`/`E` icon and Windows taskbar `VIE`/`ENG` indicator permanently in sync.
 // ---------------------------------------------------------------------------------------------
 
 const WM_TRAY_APP_HOTKEY: u32 = WM_APP + 57;
@@ -855,23 +855,6 @@ fn key_down_async(vk: VIRTUAL_KEY) -> bool {
     (unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000) != 0
 }
 
-/// Whether the foreground window's input thread currently uses the Vietnamese layout.
-fn foreground_thread_is_vi() -> bool {
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.0.is_null() {
-        return ACTIVE_HKL_IS_VI.load(Ordering::SeqCst);
-    }
-    let tid = unsafe { GetWindowThreadProcessId(fg, None) };
-    if tid == 0 {
-        return ACTIVE_HKL_IS_VI.load(Ordering::SeqCst);
-    }
-    let hkl = unsafe { GetKeyboardLayout(tid) };
-    if hkl.0.is_null() {
-        return ACTIVE_HKL_IS_VI.load(Ordering::SeqCst);
-    }
-    hkl_langid(hkl) == LANGID_VIETNAMESE
-}
-
 unsafe extern "system" fn app_hotkey_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
@@ -900,7 +883,7 @@ unsafe extern "system" fn app_hotkey_ll_proc(code: i32, wparam: WPARAM, lparam: 
                     key_down_async(VK_LWIN) || key_down_async(VK_RWIN),
                 );
                 let tray_raw = TRAY_HWND_RAW.load(Ordering::SeqCst);
-                if matches && tray_raw != 0 && !foreground_thread_is_vi() {
+                if matches && tray_raw != 0 {
                     APP_HOTKEY_SWALLOW_UP.store(true, Ordering::SeqCst);
                     unsafe {
                         let _ = PostMessageW(
@@ -964,16 +947,15 @@ fn defuse_alt_menu_activation() {
     }
 }
 
-/// Per-app hotkey pressed while Windows is on ENG: switch back to Vietnamese (V).
-fn handle_app_hotkey_on_eng(st: &ThreadLocalTray) {
+/// Toggle hotkey pressed anywhere: behave identically to a tray click so the tray `V`/`E` icon
+/// and the Windows taskbar `VIE`/`ENG` indicator always move together (V <-> VIE, E <-> ENG).
+fn handle_app_hotkey(st: &ThreadLocalTray) {
     if key_down_async(VK_MENU) {
         defuse_alt_menu_activation();
     }
     poll_foreground_hkl(st, true);
-    if !LAST_SHOWN_IS_VI.load(Ordering::SeqCst) {
-        // Switch chord dispatch waits for the user to release the modifiers (verify timer retries).
-        toggle_global_ve_from_tray(st);
-    }
+    // Switch chord dispatch waits for the user to release the modifiers (verify timer retries).
+    toggle_global_ve_from_tray(st);
 }
 
 fn sync_global_hotkeys(st: &ThreadLocalTray) {
@@ -1631,6 +1613,9 @@ fn handoff_foreground_to(st: &ThreadLocalTray, target_hwnd: Option<HWND>) {
         return;
     };
     if unsafe { !IsWindow(Some(lh)).as_bool() } {
+        return;
+    }
+    if unsafe { GetForegroundWindow() } == lh {
         return;
     }
     let have_helper = !st.focus_hwnd.0.is_null() && unsafe { IsWindow(Some(st.focus_hwnd)).as_bool() };
@@ -2622,8 +2607,11 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
     let mut did_switch_windows = false;
 
     if hkls.len() >= 2 && target_hkl.is_some() {
-        // Fast-path: Windows is ALREADY on VIE and we only lifted a per-app/global pause.
-        if want_vi && read_external_window_is_vi() == Some(true) {
+        // Fast-path: Windows is ALREADY on the requested language (e.g. lifted a per-app pause,
+        // or user double-tapped the hotkey before a deferred chord ran) and no chord is in flight.
+        if !WIN_SPACE_IN_FLIGHT.load(Ordering::SeqCst)
+            && read_external_window_is_vi() == Some(want_vi)
+        {
             PENDING_SWITCH_TARGET.store(-1, Ordering::SeqCst);
             PENDING_SWITCH_BUSY_DEFERS.store(0, Ordering::SeqCst);
             PENDING_RESTORE_AFTER_ELEVATED_HWND.store(0, Ordering::SeqCst);
@@ -2631,8 +2619,8 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
                 let _ = KillTimer(Some(st.hwnd), TIMER_VERIFY_SWITCH);
             }
             handoff_foreground_to(st, last_hwnd);
-            ACTIVE_HKL_IS_VI.store(true, Ordering::SeqCst);
-            ACTIVE_VE_IS_VI.store(true, Ordering::SeqCst);
+            ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
+            ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
         } else {
             did_switch_windows = true;
             let mut held_elevated = false;
@@ -3002,7 +2990,7 @@ unsafe extern "system" fn tray_wndproc(
         }
         WM_TRAY_APP_HOTKEY => {
             if let Some(st) = snapshot_tray() {
-                handle_app_hotkey_on_eng(&st);
+                handle_app_hotkey(&st);
             }
             LRESULT(0)
         }
