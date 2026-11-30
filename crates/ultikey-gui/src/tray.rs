@@ -661,6 +661,8 @@ pub fn spawn_tray(
         }
 
         ensure_silent_language_hotkey();
+        TRAY_HWND_RAW.store(hwnd.0 as isize, Ordering::SeqCst);
+        install_app_hotkey_hook(hinstance);
 
         if let Some(session) = TrayTsfSession::init(hwnd) {
             TRAY_TSF.with(|cell| {
@@ -756,6 +758,8 @@ pub fn spawn_tray(
                 let _ = UnhookWinEvent(win_event_hook);
             }
         }
+        uninstall_app_hotkey_hook();
+        TRAY_HWND_RAW.store(0, Ordering::SeqCst);
 
         TRAY_TSF.with(|cell| {
             if let Some(session) = cell.borrow_mut().take() {
@@ -805,7 +809,177 @@ fn unregister_global_hotkeys(hwnd: HWND) {
     HOTKEYS_REGISTERED_STATE.store(false, Ordering::SeqCst);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Per-app toggle hotkey (Alt+Z etc.) while Windows is on ENG.
+// The TSF TIP handles the hotkey only when the VIE layout is active; once the tray switched
+// Windows to ENG the TIP is unloaded and Alt+Z would go nowhere. A low-level keyboard hook in the
+// tray process catches the hotkey ONLY when the foreground thread is NOT on Vietnamese and turns
+// it into a tray V switch. On VIE the key passes through untouched to the TSF preserved key.
+// ---------------------------------------------------------------------------------------------
+
+const WM_TRAY_APP_HOTKEY: u32 = WM_APP + 57;
+/// `dwExtraInfo` tag on UltiKey-injected keys so the LL hook ignores its own input.
+const ULTIKEY_INJECT_TAG: usize = 0x554B_4D41;
+/// Unassigned virtual key used to break an Alt tap so the host app never activates its menu bar.
+const VK_ALT_MENU_DEFUSE: u16 = 0xE8;
+
+/// 0 = disabled, 1 = Alt+Z, 2 = Ctrl+Alt+Z, 3 = Ctrl+Shift+Z.
+static APP_HOTKEY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+static APP_HOTKEY_SWALLOW_UP: AtomicBool = AtomicBool::new(false);
+static APP_HOTKEY_LL_HOOK: AtomicIsize = AtomicIsize::new(0);
+static TRAY_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+
+fn app_hotkey_mode_code(hk: ultikey_core::config::AppToggleHotkey) -> u8 {
+    use ultikey_core::config::AppToggleHotkey;
+    match hk {
+        AppToggleHotkey::AltZ => 1,
+        AppToggleHotkey::CtrlAltZ => 2,
+        AppToggleHotkey::CtrlShiftZ => 3,
+        AppToggleHotkey::Disabled => 0,
+    }
+}
+
+fn app_hotkey_modifiers_match(mode: u8, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+    if win {
+        return false;
+    }
+    match mode {
+        1 => alt && !ctrl && !shift,
+        2 => ctrl && alt && !shift,
+        3 => ctrl && shift && !alt,
+        _ => false,
+    }
+}
+
+fn key_down_async(vk: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000) != 0
+}
+
+/// Whether the foreground window's input thread currently uses the Vietnamese layout.
+fn foreground_thread_is_vi() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return ACTIVE_HKL_IS_VI.load(Ordering::SeqCst);
+    }
+    let tid = unsafe { GetWindowThreadProcessId(fg, None) };
+    if tid == 0 {
+        return ACTIVE_HKL_IS_VI.load(Ordering::SeqCst);
+    }
+    let hkl = unsafe { GetKeyboardLayout(tid) };
+    if hkl.0.is_null() {
+        return ACTIVE_HKL_IS_VI.load(Ordering::SeqCst);
+    }
+    hkl_langid(hkl) == LANGID_VIETNAMESE
+}
+
+unsafe extern "system" fn app_hotkey_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
+    };
+    if code == HC_ACTION as i32 && lparam.0 != 0 {
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if kb.dwExtraInfo != ULTIKEY_INJECT_TAG && kb.vkCode == u32::from(b'Z') {
+            let msg = wparam.0 as u32;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if is_up && APP_HOTKEY_SWALLOW_UP.swap(false, Ordering::SeqCst) {
+                return LRESULT(1);
+            }
+            if is_down {
+                // Auto-repeat while the chord is still held: keep swallowing, toggle only once.
+                if APP_HOTKEY_SWALLOW_UP.load(Ordering::SeqCst) {
+                    return LRESULT(1);
+                }
+                let mode = APP_HOTKEY_MODE.load(Ordering::SeqCst);
+                let matches = app_hotkey_modifiers_match(
+                    mode,
+                    key_down_async(VK_CONTROL),
+                    key_down_async(VK_MENU),
+                    key_down_async(VK_SHIFT),
+                    key_down_async(VK_LWIN) || key_down_async(VK_RWIN),
+                );
+                let tray_raw = TRAY_HWND_RAW.load(Ordering::SeqCst);
+                if matches && tray_raw != 0 && !foreground_thread_is_vi() {
+                    APP_HOTKEY_SWALLOW_UP.store(true, Ordering::SeqCst);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(tray_raw as *mut _)),
+                            WM_TRAY_APP_HOTKEY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn install_app_hotkey_hook(hinstance: HINSTANCE) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_KEYBOARD_LL};
+    if APP_HOTKEY_LL_HOOK.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(app_hotkey_ll_proc), Some(hinstance), 0) } {
+        Ok(h) => APP_HOTKEY_LL_HOOK.store(h.0 as isize, Ordering::SeqCst),
+        Err(e) => log_line(
+            LogLevel::Warn,
+            "ultikey-gui",
+            None,
+            &format!("Per-app hotkey LL hook install failed: {e}"),
+        ),
+    }
+}
+
+fn uninstall_app_hotkey_hook() {
+    use windows::Win32::UI::WindowsAndMessaging::{HHOOK, UnhookWindowsHookEx};
+    let raw = APP_HOTKEY_LL_HOOK.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+        }
+    }
+}
+
+/// Tap an unassigned key so releasing Alt afterwards never opens the host app's menu bar.
+fn defuse_alt_menu_activation() {
+    let mk = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(VK_ALT_MENU_DEFUSE),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: ULTIKEY_INJECT_TAG,
+            },
+        },
+    };
+    let seq = [mk(KEYBD_EVENT_FLAGS(0)), mk(KEYEVENTF_KEYUP)];
+    unsafe {
+        let _ = SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Per-app hotkey pressed while Windows is on ENG: switch back to Vietnamese (V).
+fn handle_app_hotkey_on_eng(st: &ThreadLocalTray) {
+    if key_down_async(VK_MENU) {
+        defuse_alt_menu_activation();
+    }
+    poll_foreground_hkl(st, true);
+    if !LAST_SHOWN_IS_VI.load(Ordering::SeqCst) {
+        // Switch chord dispatch waits for the user to release the modifiers (verify timer retries).
+        toggle_global_ve_from_tray(st);
+    }
+}
+
 fn sync_global_hotkeys(st: &ThreadLocalTray) {
+    if let Ok(g) = st.shared_cfg.lock() {
+        APP_HOTKEY_MODE.store(app_hotkey_mode_code(g.app_toggle_hotkey), Ordering::SeqCst);
+    }
     let want = st
         .shared_cfg
         .lock()
@@ -2826,6 +3000,12 @@ unsafe extern "system" fn tray_wndproc(
             }
             LRESULT(0)
         }
+        WM_TRAY_APP_HOTKEY => {
+            if let Some(st) = snapshot_tray() {
+                handle_app_hotkey_on_eng(&st);
+            }
+            LRESULT(0)
+        }
         WM_TRAY_WIN_SPACE_DONE => {
             if let Some(st) = snapshot_tray() {
                 finish_focus_after_win_space(&st);
@@ -4218,5 +4398,29 @@ mod tests {
             chord,
             SwitchChord::LeftAltShift | SwitchChord::LeftCtrlShift
         ));
+    }
+
+    #[test]
+    fn app_hotkey_modifier_matching_covers_all_modes() {
+        use ultikey_core::config::AppToggleHotkey;
+        let alt_z = app_hotkey_mode_code(AppToggleHotkey::AltZ);
+        let ctrl_alt_z = app_hotkey_mode_code(AppToggleHotkey::CtrlAltZ);
+        let ctrl_shift_z = app_hotkey_mode_code(AppToggleHotkey::CtrlShiftZ);
+        let off = app_hotkey_mode_code(AppToggleHotkey::Disabled);
+
+        // (ctrl, alt, shift, win)
+        assert!(app_hotkey_modifiers_match(alt_z, false, true, false, false));
+        assert!(!app_hotkey_modifiers_match(alt_z, true, true, false, false));
+        assert!(!app_hotkey_modifiers_match(alt_z, false, true, true, false));
+        assert!(!app_hotkey_modifiers_match(alt_z, false, true, false, true));
+        assert!(!app_hotkey_modifiers_match(alt_z, false, false, false, false));
+
+        assert!(app_hotkey_modifiers_match(ctrl_alt_z, true, true, false, false));
+        assert!(!app_hotkey_modifiers_match(ctrl_alt_z, false, true, false, false));
+
+        assert!(app_hotkey_modifiers_match(ctrl_shift_z, true, false, true, false));
+        assert!(!app_hotkey_modifiers_match(ctrl_shift_z, true, true, true, false));
+
+        assert!(!app_hotkey_modifiers_match(off, false, true, false, false));
     }
 }
