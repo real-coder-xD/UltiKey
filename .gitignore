@@ -3,11 +3,9 @@
 /target-*/
 /crates/ultikey-setup/target/
 
-# Staged & root compiled release artifacts (published via GitHub Releases, not Git)
+# Staged & intermediate compiled artifacts (UltiKeySetup.exe + .sha256 are tracked at repo root)
 /crates/ultikey-setup/payload/
 /UltiKey.exe
-/UltiKeySetup.exe
-/UltiKeySetup.exe.sha256
 /ultikey-ctl.exe
 /SHA256SUMS.txt
 
