@@ -14,14 +14,23 @@ use ultikey_core::converter::{
 };
 use ultikey_core::logger::{LogLevel, log_line};
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-    UnregisterHotKey, VK_F6, VK_F7, VK_F8, VK_F9,
+    GetKeyboardLayout, HKL, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    RegisterHotKey, UnregisterHotKey, VK_F6, VK_F7, VK_F8, VK_F9,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::TextServices::{
+    CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr,
+    TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_ENABLEPROFILE, TF_IPPMF_FORSESSION,
+    TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -31,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
     WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
-use windows_core::PCWSTR;
+use windows_core::{GUID, PCWSTR};
 
 pub const GUI_WINDOW_TITLE: &str = "UltiKey — Bộ gõ tiếng Việt";
 
@@ -46,8 +55,12 @@ const TRAY_UID: u32 = 0x554B;
 const TIMER_TRAY_RETRY: usize = 1;
 const TIMER_CFG_POLL: usize = 2;
 const TIMER_VE_POLL: usize = 3;
+const TIMER_SINGLE_CLICK: usize = 4;
 const MAX_TRAY_RETRIES: u32 = 60;
-const LANGID_VIETNAMESE: usize = 0x042A;
+const LANGID_VIETNAMESE: u16 = 0x042A;
+const LANGID_ENGLISH_US: u16 = 0x0409;
+const CLSID_ULTIKEY_TEXT_SERVICE: GUID = GUID::from_u128(0xB9E47A10_6C21_4F3A_9D82_1A4E55F80C01);
+const GUID_ULTIKEY_PROFILE: GUID = GUID::from_u128(0xB9E47A10_6C21_4F3A_9D82_1A4E55F80C02);
 const HK_CLIP_AUTO_UNICODE: i32 = 1;
 const HK_CLIP_STRIP_ACCENTS: i32 = 2;
 const HK_CLIP_INVERT_CASE: i32 = 3;
@@ -252,7 +265,7 @@ pub fn spawn_tray(
         poll_foreground_hkl(&state, false);
         unsafe {
             let _ = SetTimer(Some(hwnd), TIMER_CFG_POLL, 2000, None);
-            let _ = SetTimer(Some(hwnd), TIMER_VE_POLL, 300, None);
+            let _ = SetTimer(Some(hwnd), TIMER_VE_POLL, 200, None);
         }
         if apply_tray_icon(&state, true) {
             log_line(
@@ -522,17 +535,93 @@ fn handle_global_hotkey(st: &ThreadLocalTray, id: i32) {
     }
 }
 
+/// Switch the live Windows desktop session input language (`ENG` <-> `VIE - UltiKey`) natively
+/// via `ITfInputProcessorProfileMgr::ActivateProfile(..., TF_IPPMF_FORSESSION)` so the Windows
+/// taskbar `ENG`/`VIE` indicator and UltiKey's red `V` / blue `E` tray icon stay 100% unified.
+fn switch_windows_input_profile(to_vietnamese: bool) -> bool {
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr_init.is_ok();
+        let ok = (|| -> bool {
+            let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) else {
+                return false;
+            };
+            let flags = TF_IPPMF_FORSESSION
+                | TF_IPPMF_ENABLEPROFILE
+                | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE;
+            if to_vietnamese {
+                mgr.ActivateProfile(
+                    TF_PROFILETYPE_INPUTPROCESSOR,
+                    LANGID_VIETNAMESE,
+                    &CLSID_ULTIKEY_TEXT_SERVICE,
+                    &GUID_ULTIKEY_PROFILE,
+                    HKL(std::ptr::null_mut()),
+                    flags,
+                )
+                .is_ok()
+            } else {
+                let zero = GUID::zeroed();
+                mgr.ActivateProfile(
+                    TF_PROFILETYPE_KEYBOARDLAYOUT,
+                    LANGID_ENGLISH_US,
+                    &zero,
+                    &zero,
+                    HKL(0x0409_0409usize as *mut _),
+                    flags,
+                )
+                .is_ok()
+            }
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        ok
+    }
+}
+
+fn is_session_profile_vietnamese() -> Option<bool> {
+    unsafe {
+        let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr_init.is_ok();
+        let res = (|| -> Option<bool> {
+            let mgr: ITfInputProcessorProfileMgr = CoCreateInstance(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .ok()?;
+            let mut prof = windows::Win32::UI::TextServices::TF_INPUTPROCESSORPROFILE::default();
+            mgr.GetActiveProfile(
+                &windows::Win32::UI::TextServices::GUID_TFCAT_TIP_KEYBOARD,
+                &mut prof,
+            )
+            .ok()?;
+            Some(prof.langid == LANGID_VIETNAMESE)
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
 /// Detect whether the active foreground desktop window currently uses Windows Vietnamese layout (`0x042A`),
 /// ignoring the taskbar (`Shell_TrayWnd`) and UltiKey's own flyout so clicking the tray never flickers.
 fn poll_foreground_hkl(st: &ThreadLocalTray, refresh_icon: bool) {
     let fg = unsafe { GetForegroundWindow() };
-    if fg.0.is_null() {
-        return;
-    }
-    let mut cls_buf = [0u16; 64];
-    let len = unsafe { GetClassNameW(fg, &mut cls_buf) } as usize;
-    if len > 0 {
-        let cls = String::from_utf16_lossy(&cls_buf[..len]);
+    let mut is_vi_hkl = None;
+    if !fg.0.is_null() {
+        let mut cls_buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(fg, &mut cls_buf) } as usize;
+        let cls = if len > 0 {
+            String::from_utf16_lossy(&cls_buf[..len])
+        } else {
+            String::new()
+        };
         if cls == "Shell_TrayWnd"
             || cls == "NotifyIconOverflowWindow"
             || cls == "TopLevelWindowForOverflowXamlIsland"
@@ -540,13 +629,25 @@ fn poll_foreground_hkl(st: &ThreadLocalTray, refresh_icon: bool) {
         {
             return;
         }
+        // Desktop shell, UWP ApplicationFrameWindow, and Windows Terminal don't expose real TSF
+        // language via GetKeyboardLayout(top_level_tid) -> query TSF session profile directly.
+        let use_session_profile = cls == "Progman"
+            || cls == "WorkerW"
+            || cls == "ApplicationFrameWindow"
+            || cls == "CASCADIA_HOSTING_WINDOW_CLASS";
+        if use_session_profile {
+            is_vi_hkl = is_session_profile_vietnamese();
+        } else {
+            let tid = unsafe { GetWindowThreadProcessId(fg, None) };
+            if tid != 0 {
+                let hkl = unsafe { GetKeyboardLayout(tid) };
+                is_vi_hkl = Some(((hkl.0 as usize) & 0xFFFF) == (LANGID_VIETNAMESE as usize));
+            }
+        }
     }
-    let tid = unsafe { GetWindowThreadProcessId(fg, None) };
-    if tid == 0 {
+    let Some(is_vi_hkl) = is_vi_hkl.or_else(is_session_profile_vietnamese) else {
         return;
-    }
-    let hkl = unsafe { GetKeyboardLayout(tid) };
-    let is_vi_hkl = ((hkl.0 as usize) & 0xFFFF) == LANGID_VIETNAMESE;
+    };
     let prev = ACTIVE_HKL_IS_VI.swap(is_vi_hkl, Ordering::SeqCst);
     if is_vi_hkl && !prev {
         // Switched back to VIE via Win+Space -> assume active unless TSF reports per-app E
@@ -561,25 +662,19 @@ fn poll_foreground_hkl(st: &ThreadLocalTray, refresh_icon: bool) {
     }
 }
 
+/// Unified 1-click V <-> E toggle: switches Windows' actual session input language (`VIE` <-> `ENG`)
+/// while keeping `cfg.enabled = true` so tray `V`/`E` and taskbar `VIE`/`ENG` never desync.
 fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
-    if !ACTIVE_HKL_IS_VI.load(Ordering::SeqCst) {
-        show_tray_toast(
-            st,
-            "UltiKey",
-            "Windows đang ở bàn phím ENG — bấm Win + Space sang VIE để gõ tiếng Việt",
-            false,
-        );
-        return;
-    }
-    let next_enabled = {
-        let Ok(mut guard) = st.shared_cfg.lock() else {
-            return;
-        };
-        if let Ok(disk) = AppConfig::load_strict(&st.cfg_path) {
-            *guard = disk;
-        }
-        guard.enabled = !guard.enabled;
-        let next = guard.enabled;
+    let currently_vi = LAST_SHOWN_IS_VI.load(Ordering::SeqCst);
+    let want_vi = !currently_vi;
+
+    // Ensure `cfg.enabled` is true whenever switching to Vietnamese so a previously disabled
+    // config.json never leaves tray stuck on `E` while Windows taskbar displays `VIE`.
+    if want_vi
+        && let Ok(mut guard) = st.shared_cfg.lock()
+        && !guard.enabled
+    {
+        guard.enabled = true;
         if guard.save(&st.cfg_path).is_ok()
             && let Ok(mut mt) = TRAY_CFG_MTIME.lock()
         {
@@ -588,14 +683,35 @@ fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
                 .ok();
         }
         st.cfg_dirty.store(true, Ordering::SeqCst);
-        next
-    };
-    ACTIVE_VE_IS_VI.store(next_enabled, Ordering::SeqCst);
-    apply_tray_icon(st, false);
-    let note = if next_enabled {
-        "Đã bật gõ Tiếng Việt (V)"
+    }
+
+    if switch_windows_input_profile(want_vi) {
+        ACTIVE_HKL_IS_VI.store(want_vi, Ordering::SeqCst);
+        ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
     } else {
-        "Đã chuyển sang Tiếng Anh (E)"
+        // Fallback if TSF ActivateProfile is blocked: toggle config.enabled directly
+        if let Ok(mut guard) = st.shared_cfg.lock() {
+            if let Ok(disk) = AppConfig::load_strict(&st.cfg_path) {
+                *guard = disk;
+            }
+            guard.enabled = want_vi;
+            if guard.save(&st.cfg_path).is_ok()
+                && let Ok(mut mt) = TRAY_CFG_MTIME.lock()
+            {
+                *mt = std::fs::metadata(&st.cfg_path)
+                    .and_then(|md| md.modified())
+                    .ok();
+            }
+            st.cfg_dirty.store(true, Ordering::SeqCst);
+        }
+        ACTIVE_VE_IS_VI.store(want_vi, Ordering::SeqCst);
+    }
+
+    apply_tray_icon(st, false);
+    let note = if want_vi {
+        "Đã chuyển sang Tiếng Việt (V · VIE)"
+    } else {
+        "Đã chuyển sang Tiếng Anh (E · ENG)"
     };
     let _ = st.tx.send(TrayUiCommand::StatusNote(note.to_string()));
     st.egui_ctx.request_repaint();
@@ -755,23 +871,26 @@ unsafe extern "system" fn tray_wndproc(
         WM_TRAY_ICON => {
             let ev = lparam.0 as u32;
             if ev == WM_RBUTTONUP {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_SINGLE_CLICK);
+                }
                 show_modern_flyout();
             } else if ev == WM_LBUTTONUP {
                 if IGNORE_NEXT_LBUTTONUP.swap(false, Ordering::SeqCst) {
                     return LRESULT(0);
                 }
                 tray_flyout::hide_flyout();
-                if let Some(st) = snapshot_tray() {
-                    toggle_global_ve_from_tray(&st);
+                // Defer single-click toggle by 180ms so double-click opens settings cleanly with zero flicker
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_SINGLE_CLICK, 180, None);
                 }
             } else if ev == WM_LBUTTONDBLCLK {
                 IGNORE_NEXT_LBUTTONUP.store(true, Ordering::SeqCst);
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_SINGLE_CLICK);
+                }
                 tray_flyout::hide_flyout();
                 if let Some(st) = snapshot_tray() {
-                    // Revert the toggle performed by the first click of the double-click and open GUI
-                    if ACTIVE_HKL_IS_VI.load(Ordering::SeqCst) {
-                        toggle_global_ve_from_tray(&st);
-                    }
                     show_gui_window(&st);
                 }
             }
@@ -830,7 +949,14 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_VE_POLL {
+            if wparam.0 == TIMER_SINGLE_CLICK {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_SINGLE_CLICK);
+                }
+                if let Some(st) = snapshot_tray() {
+                    toggle_global_ve_from_tray(&st);
+                }
+            } else if wparam.0 == TIMER_VE_POLL {
                 if let Some(st) = snapshot_tray() {
                     poll_foreground_hkl(&st, true);
                 }
@@ -876,6 +1002,7 @@ unsafe extern "system" fn tray_wndproc(
                 let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
                 let _ = KillTimer(Some(hwnd), TIMER_CFG_POLL);
                 let _ = KillTimer(Some(hwnd), TIMER_VE_POLL);
+                let _ = KillTimer(Some(hwnd), TIMER_SINGLE_CLICK);
             }
             tray_flyout::destroy_flyout();
             if let Ok(mut guard) = TRAY_CTX.lock()
