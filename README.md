@@ -13,20 +13,6 @@
 
 ---
 
-## Mục lục
-
-- [Tính năng chính](#tính-năng-chính)
-- [Phím tắt mặc định](#phím-tắt-mặc-định)
-- [Cài đặt & Cập nhật](#cài-đặt--cập-nhật)
-- [Cấu hình qua dòng lệnh (`ultikey-ctl`)](#cấu-hình-qua-dòng-lệnh-ultikey-ctl)
-- [Kiến trúc mã nguồn](#kiến-trúc-mã-nguồn)
-- [Build từ mã nguồn & Kiểm thử](#build-từ-mã-nguồn--kiểm-thử)
-- [Khắc phục sự cố & Gỡ lỗi](#khắc-phục-sự-cố--gỡ-lỗi)
-- [Quyền riêng tư & An toàn](#quyền-riêng-tư--an-toàn)
-- [Đóng góp & Giấy phép](#đóng-góp--giấy-phép)
-
----
-
 ## Tính năng chính
 
 ### 1. Bộ gõ tiếng Việt thuần Windows TSF
