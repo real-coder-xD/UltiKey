@@ -20,7 +20,10 @@
 - Configurable per-app V/E toggle hotkey (`Alt+Z`, `Ctrl+Alt+Z`, `Ctrl+Shift+Z`, Disabled) via `ITfKeystrokeMgr::PreserveKey` + direct `TestKeyDown`/`KeyDown` fallback with 200 ms debounce and async live V/E tray notification.
 
 ### Control Panel GUI & Installer (`ultikey-gui`, `ultikey-setup`)
-- Modern Light-theme Control Panel with custom frameless pure-white title bar, 100% vector icons, live **V / E** System Tray icon, Windows 11 SDF-antialiased Tray Flyout, and Global Hotkeys (`Ctrl+Shift+F6..F9`).
+- Modern Light-theme Control Panel with custom frameless pure-white title bar, 100% vector icons, classic red **`V`** / blue **`E`** System Tray icon synced 1-to-1 with Windows **`VIE` / `ENG`**, and Global Hotkeys (`Ctrl+Shift+F6..F9`).
+- Silent zero-flash tray language switching: auto-configures Windows `HKCU\Keyboard Layout\Toggle` (`Left Alt + Shift` scan-code chord, preserving existing `"1"`/`"2"` preference via `SendMessageTimeoutW`), cloaks `Shell_InputSwitchTopLevelWindow` during synthetic switches, and restores original window state automatically.
+- Direct 1-click toggle UX on tray icon (left, right, and rapid double-click toggle `V ↔ E` without opening menus; relaunching `UltiKey.exe` brings Settings to foreground via `AllowSetForegroundWindow`).
+- Bidirectional `Alt+Z` (`Ctrl+Alt+Z` / `Ctrl+Shift+Z`) toggle synced with Windows `VIE ↔ ENG` in both directions via a self-healing `WH_KEYBOARD_LL` hook in `UltiKey.exe`.
 - Native Windows `GetOpenFileNameW`/`GetSaveFileNameW` dialogs for JSON backup/import, UniKey macro import/export (UTF-8 / UTF-8 BOM / UTF-16 LE/BE / CP1252), and direct `.txt`/`.rtf` file conversion.
-- Zero-dependency WinHTTP GitHub Releases update checker.
-- Single-file UAC `UltiKeySetup.exe` with locked-DLL hot-swap, unelevated `UltiKey.exe` launch via Explorer token (`CreateProcessWithTokenW`), Windows Settings Installed Apps (ARP) registration, Explorer icon cache flush (`SHChangeNotify`), SHA-256 output, Authenticode signer script, and Triple-Arch GitHub Actions CI (`x64` + `x86` + `ARM64`).
+- Zero-dependency WinHTTP GitHub Releases update checker with path-segment validation.
+- Single-file UAC `UltiKeySetup.exe` with locked-DLL hot-swap, unelevated `UltiKey.exe` launch on `winsta0\default` via Explorer token (`CreateProcessWithTokenW`), Windows Settings Installed Apps (ARP) registration, Explorer icon cache flush (`SHChangeNotify`), SHA-256 output, Authenticode signer script, and Triple-Arch GitHub Actions CI (`x64` + `x86` + `ARM64`).

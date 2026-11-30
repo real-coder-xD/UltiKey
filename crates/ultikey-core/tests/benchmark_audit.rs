@@ -244,7 +244,7 @@ fn audit_2_code_urls_emails_paths_acronyms_telex() {
         ("www.google.com/search?q=rust", "www.google.com/search?q=rust"),
         ("admin@example.com", "admin@example.com"),
         ("hacker.dev@gmail.com", "hacker.dev@gmail.com"),
-        (r"C:\Users\Hacker\Desktop\text.txt", r"C:\Users\Hacker\Desktop\text.txt"),
+        (r"C:\Users\Alice\Desktop\text.txt", r"C:\Users\Alice\Desktop\text.txt"),
         ("cargo test --release --workspace", "cargo test --release --workspace"),
         ("git commit -m \"fix password diff error\"", "git commit -m \"fix password diff error\""),
         ("fn get_user_by_id(id: usize) -> Result<String, Error>", "fn get_user_by_id(id: usize) -> Result<String, Error>"),

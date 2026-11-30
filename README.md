@@ -6,7 +6,7 @@
 
 **UltiKey** là bộ gõ tiếng Việt mã nguồn mở thuần **Windows Text Services Framework (TSF)**, viết bằng **Rust**.
 
-- **Không hook bàn phím toàn cục (`WH_KEYBOARD_LL`)** — chạy trực tiếp như một Windows Input Method Editor (IME) nguyên sinh.
+- **Phần gõ tiếng Việt (`ultikey_tsf.dll`) thuần Windows IME (không dùng `WH_KEYBOARD_LL`)** — chạy trực tiếp qua Windows Text Services Framework (TSF); chỉ tiến trình khay hệ thống tùy chọn (`UltiKey.exe`) mới cài hook nhẹ cho phím tắt bật/tắt `Alt + Z`.
 - **Kiến trúc Zero-Daemon** — phần gõ tiếng Việt (`ultikey_tsf.dll`) hoạt động độc lập trong từng tiến trình ứng dụng, không cần tiến trình nền để gõ; `UltiKey.exe` là bảng điều khiển / biểu tượng khay hệ thống tùy chọn.
 - **Song kiến trúc (Dual-Arch)** — hỗ trợ đồng thời ứng dụng **64-bit (`x64`)** và **32-bit WoW64 (`x86`)**, tương thích cả UWP/AppContainer (Edge, Notepad mới, Start Menu) lẫn ứng dụng chạy quyền Administrator.
 - **Hiệu năng lõi cao** — bộ phân tích âm tiết không cấp phát động (`zero-allocation`), đạt tốc độ xử lý **>6,5 triệu phím/giây (~150 ns/phím)**.
@@ -58,7 +58,7 @@
   - Chuyển đổi trực tiếp file **`.txt` / `.rtf`** sang Unicode (tự giữ nguyên định dạng RTF, xử lý `\ucN`, mã CP1252 `0x80..0x9F` và tự đổi tên font `.Vn*`/`VNI-*` trong `\fonttbl` sang `Times New Roman`/`Arial`/`Courier New`).
   - Tiện ích xử lý văn bản: bỏ dấu tiếng Việt, sửa lỗi CapsLock (đảo HOA/thường), Viết Hoa Đầu Từ, IN HOA, chữ thường.
 - **Giao diện hiện đại & Khay hệ thống trực quan:**
-  - Icon khay hệ thống tự đổi trạng thái **V / E** theo ứng dụng đang gõ, kèm thẻ **Tray Flyout** (nhấp chuột phải) để đổi nhanh kiểu gõ, quy tắc bỏ dấu, Quick Telex, chuyển mã Clipboard.
+  - Icon khay hệ thống **V đỏ / E xanh** đồng bộ 1-1 với trạng thái `VIE` / `ENG` của Windows; nhấp chuột trái hoặc phải để chuyển nhanh `V ↔ E` êm không chớp bảng chuyển ngôn ngữ của Windows. Chạy lại `UltiKey.exe` từ Start Menu / Desktop khi cần mở bảng điều khiển.
   - **TSF Doctor** kiểm tra sức khỏe 6 hạng mục (DLL x64, DLL x86 WoW64, COM CLSID x64/x86, cấu hình, nhật ký lỗi) và nút **Kiểm tra cập nhật** từ GitHub Releases.
 
 ---
@@ -68,7 +68,7 @@
 | Phím tắt | Chức năng |
 | --- | --- |
 | `Win + Space` | Chuyển đổi ngôn ngữ Windows nguyên sinh (`ENG` ↔ `VIE — UltiKey`) |
-| `Alt + Z` *(tùy chỉnh)* | Bật/tắt tiếng Việt riêng cho ứng dụng hiện tại & tự động ghi nhớ (đổi được sang `Ctrl+Alt+Z`, `Ctrl+Shift+Z` hoặc Tắt) |
+| `Alt + Z` *(tùy chỉnh)* | Bật/tắt `V ↔ E` hai chiều đồng bộ trực tiếp với `VIE ↔ ENG` của Windows (đổi được sang `Ctrl+Alt+Z`, `Ctrl+Shift+Z` hoặc Tắt) |
 | `Esc` *(khi từ có dấu)* | Hoàn tác từ đang gõ về đúng chuỗi phím ASCII gốc |
 | `Ctrl + Shift + F6` | Tự động chuyển mã Clipboard (NFD / TCVN3 / VNI-Windows → Unicode NFC) |
 | `Ctrl + Shift + F7` | Bỏ dấu tiếng Việt trên văn bản trong Clipboard |
@@ -172,8 +172,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p ultikey-tsf --target i686-pc-windows-msvc -- -D warnings
 cargo clippy --manifest-path crates/ultikey-setup/Cargo.toml --all-targets -- -D warnings
 
-# Chạy toàn bộ 61 bài test (gồm stress/fuzz >1,6 triệu phím, benchmark tốc độ,
-# kiểm tra 144 nguyên âm Unicode và 134 ký tự chuyển mã TCVN3/VNI/VIQR/NFD)
+# Chạy toàn bộ 79 bài test x64 (gồm stress/fuzz >1,6 triệu phím, benchmark tốc độ,
+# kiểm tra 144 nguyên âm Unicode và 134 ký tự chuyển mã TCVN3/VNI/VIQR/NFD) + 8 test x86 TSF
 cargo test --release --workspace -- --nocapture
 ```
 
