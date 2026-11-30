@@ -18,8 +18,9 @@ use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_BACK,
+    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+    SendInput, VIRTUAL_KEY, VK_BACK,
     VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
     VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
     VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT,
@@ -242,11 +243,14 @@ fn expand_macro_lazy(cfg: &AppConfig, candidate: &str) -> Option<(String, usize,
 
 fn push_vk_input(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY, key_up: bool) {
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
-    let flags = if key_up {
+    let mut flags = if key_up {
         KEYEVENTF_KEYUP
     } else {
         KEYBD_EVENT_FLAGS(0)
     };
+    if vk == VK_LEFT {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
     inputs.push(INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -1708,9 +1712,16 @@ mod tests {
         assert_eq!(left_with_shift.len(), 8); // LShift up + 3*(Left down+up) + LShift down
         unsafe {
             let first = left_with_shift[0].Anonymous.ki;
+            let arrow_down = left_with_shift[1].Anonymous.ki;
+            let arrow_up = left_with_shift[2].Anonymous.ki;
             let last = left_with_shift[7].Anonymous.ki;
             assert_eq!(first.wVk, VK_LSHIFT);
             assert!(first.dwFlags.contains(KEYEVENTF_KEYUP));
+            assert_eq!(arrow_down.wVk, VK_LEFT);
+            assert!(arrow_down.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+            assert!(!arrow_down.dwFlags.contains(KEYEVENTF_KEYUP));
+            assert_eq!(arrow_up.wVk, VK_LEFT);
+            assert!(arrow_up.dwFlags.contains(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
             assert_eq!(last.wVk, VK_LSHIFT);
             assert!(!last.dwFlags.contains(KEYEVENTF_KEYUP));
         }

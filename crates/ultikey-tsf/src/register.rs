@@ -190,9 +190,9 @@ pub fn unregister_server() -> Result<()> {
     let hr_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let need_uninit = hr_init.is_ok();
 
-    let _ = (|| -> Result<()> {
-        let cat_mgr: ITfCategoryMgr =
-            unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)? };
+    if let Ok(cat_mgr) =
+        unsafe { CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
+    {
         for cat in CATEGORIES {
             unsafe {
                 let _ = cat_mgr.UnregisterCategory(
@@ -202,9 +202,15 @@ pub fn unregister_server() -> Result<()> {
                 );
             }
         }
+    }
 
-        let profile_mgr: ITfInputProcessorProfileMgr =
-            unsafe { CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)? };
+    if let Ok(profile_mgr) = unsafe {
+        CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+            &CLSID_TF_InputProcessorProfiles,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+    } {
         unsafe {
             let _ = profile_mgr.UnregisterProfile(
                 &CLSID_ULTIKEY_TEXT_SERVICE,
@@ -213,8 +219,7 @@ pub fn unregister_server() -> Result<()> {
                 0,
             );
         }
-        Ok(())
-    })();
+    }
 
     if need_uninit {
         unsafe { CoUninitialize() };

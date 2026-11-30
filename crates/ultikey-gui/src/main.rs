@@ -55,7 +55,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, ICON_BIG, ICON_SMALL, PostMessageW, WM_SETICON,
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
+    PostMessageW, WM_SETICON,
 };
 use windows_core::PCWSTR;
 
@@ -2857,10 +2858,20 @@ fn main() {
     let mutex_w = to_wide_null(SINGLE_INSTANCE_MUTEX);
     let mutex_handle = unsafe { CreateMutexW(None, true, PCWSTR(mutex_w.as_ptr())).ok() };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let tray_cls_w = to_wide_null(TRAY_WINDOW_CLASS);
-        if let Ok(existing) = unsafe { FindWindowW(PCWSTR(tray_cls_w.as_ptr()), PCWSTR::null()) } {
-            unsafe {
-                let _ = PostMessageW(Some(existing), WM_TRAY_SHOW_EXISTING, WPARAM(0), LPARAM(0));
+        if !start_minimized {
+            let tray_cls_w = to_wide_null(TRAY_WINDOW_CLASS);
+            if let Ok(existing) =
+                unsafe { FindWindowW(PCWSTR(tray_cls_w.as_ptr()), PCWSTR::null()) }
+            {
+                unsafe {
+                    let mut existing_pid = 0u32;
+                    GetWindowThreadProcessId(existing, Some(&mut existing_pid));
+                    if existing_pid != 0 {
+                        let _ = AllowSetForegroundWindow(existing_pid);
+                    }
+                    let _ =
+                        PostMessageW(Some(existing), WM_TRAY_SHOW_EXISTING, WPARAM(0), LPARAM(0));
+                }
             }
         }
         if let Some(h) = mutex_handle {

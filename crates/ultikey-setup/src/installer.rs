@@ -353,21 +353,51 @@ fn unregister_arp_uninstall() {
 }
 
 /// Ensure Windows native language toggle hotkey is configured to `1` (Left Alt + Shift)
-/// under `HKCU\Keyboard Layout\Toggle` so the taskbar tray icon can switch languages
-/// silently without triggering the Windows 10/11 `Win+Space` flyout popup.
+/// under `HKCU\Keyboard Layout\Toggle` (preserving an existing `"1"` or `"2"` preference)
+/// so the taskbar tray icon can switch languages silently without `Win+Space`.
 fn ensure_silent_language_hotkey() {
+    use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+
     let subkey = to_wide_null(r"Keyboard Layout\Toggle");
+    let val_name = to_wide_null("Language Hotkey");
+    let mut buf = [0u16; 16];
+    let mut cb = (buf.len() * 2) as u32;
+    if unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(val_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut cb),
+        )
+    }
+    .is_ok()
+        && cb >= 2
+    {
+        let len = ((cb as usize) / 2).saturating_sub(1).min(buf.len());
+        let cur = String::from_utf16_lossy(&buf[..len]);
+        if matches!(cur.trim(), "1" | "2") {
+            return;
+        }
+    }
+
     let mut hkey = HKEY::default();
     if unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hkey) }.is_ok() {
         set_reg_sz(hkey, "Language Hotkey", "1");
         set_reg_sz(hkey, "Hotkey", "1");
         unsafe {
             let _ = RegCloseKey(hkey);
-            let _ = PostMessageW(
-                Some(HWND_BROADCAST),
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
                 WM_SETTINGCHANGE,
                 WPARAM(0),
                 LPARAM(subkey.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                None,
             );
         }
     }
@@ -512,8 +542,10 @@ fn launch_unelevated(exe_path: &Path) {
                         let work_dir_w = exe_path
                             .parent()
                             .map(|p| to_wide_null(&p.to_string_lossy()));
+                        let mut desktop_w = to_wide_null(r"winsta0\default");
                         let si = STARTUPINFOW {
                             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                            lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
                             ..Default::default()
                         };
                         let mut pi = PROCESS_INFORMATION::default();

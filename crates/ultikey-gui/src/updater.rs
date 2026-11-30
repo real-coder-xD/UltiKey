@@ -37,8 +37,10 @@ pub fn normalize_repo_slug(raw: &str) -> Option<String> {
         return None;
     }
     let valid_part = |p: &str| {
-        p.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
     if valid_part(owner) && valid_part(repo) {
         Some(format!("{owner}/{repo}"))
@@ -231,6 +233,9 @@ mod tests {
         assert_eq!(normalize_repo_slug("onlyowner"), None);
         assert_eq!(normalize_repo_slug("a/b/c"), None);
         assert_eq!(normalize_repo_slug("a/b?foo=1"), None);
+        assert_eq!(normalize_repo_slug("./UltiKey"), None);
+        assert_eq!(normalize_repo_slug("user/.."), None);
+        assert_eq!(normalize_repo_slug("../.."), None);
     }
 
     #[test]

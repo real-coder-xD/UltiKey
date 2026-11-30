@@ -285,12 +285,14 @@ impl TrayTsfSession {
             let thread_mgr: ITfThreadMgr =
                 CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER).ok()?;
             let client_id = thread_mgr.Activate().ok()?;
-            let profile_mgr: ITfInputProcessorProfileMgr = CoCreateInstance(
+            let Ok(profile_mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
                 &CLSID_TF_InputProcessorProfiles,
                 None,
                 CLSCTX_INPROC_SERVER,
-            )
-            .ok()?;
+            ) else {
+                let _ = thread_mgr.Deactivate();
+                return None;
+            };
 
             let doc_mgr = thread_mgr.CreateDocumentMgr().ok().inspect(|dm| {
                 let mut ctx = None;
@@ -855,6 +857,29 @@ fn key_down_async(vk: VIRTUAL_KEY) -> bool {
     (unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000) != 0
 }
 
+/// Pure state transition on `Z` keydown in the LL hook.
+/// Returns `(swallow_key, trigger_toggle)` and self-heals a stuck `swallow_up` flag when modifiers
+/// no longer match so normal typing of `'z'` is never eaten after a lost key-up.
+fn step_app_hotkey_keydown(
+    matches: bool,
+    swallow_up: &AtomicBool,
+    has_tray: bool,
+) -> (bool, bool) {
+    if !matches {
+        swallow_up.store(false, Ordering::SeqCst);
+        return (false, false);
+    }
+    if swallow_up.load(Ordering::SeqCst) {
+        return (true, false);
+    }
+    if has_tray {
+        swallow_up.store(true, Ordering::SeqCst);
+        (true, true)
+    } else {
+        (false, false)
+    }
+}
+
 unsafe extern "system" fn app_hotkey_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
@@ -870,10 +895,6 @@ unsafe extern "system" fn app_hotkey_ll_proc(code: i32, wparam: WPARAM, lparam: 
                 return LRESULT(1);
             }
             if is_down {
-                // Auto-repeat while the chord is still held: keep swallowing, toggle only once.
-                if APP_HOTKEY_SWALLOW_UP.load(Ordering::SeqCst) {
-                    return LRESULT(1);
-                }
                 let mode = APP_HOTKEY_MODE.load(Ordering::SeqCst);
                 let matches = app_hotkey_modifiers_match(
                     mode,
@@ -883,8 +904,9 @@ unsafe extern "system" fn app_hotkey_ll_proc(code: i32, wparam: WPARAM, lparam: 
                     key_down_async(VK_LWIN) || key_down_async(VK_RWIN),
                 );
                 let tray_raw = TRAY_HWND_RAW.load(Ordering::SeqCst);
-                if matches && tray_raw != 0 {
-                    APP_HOTKEY_SWALLOW_UP.store(true, Ordering::SeqCst);
+                let (swallow, trigger) =
+                    step_app_hotkey_keydown(matches, &APP_HOTKEY_SWALLOW_UP, tray_raw != 0);
+                if trigger {
                     unsafe {
                         let _ = PostMessageW(
                             Some(HWND(tray_raw as *mut _)),
@@ -893,6 +915,8 @@ unsafe extern "system" fn app_hotkey_ll_proc(code: i32, wparam: WPARAM, lparam: 
                             LPARAM(0),
                         );
                     }
+                }
+                if swallow {
                     return LRESULT(1);
                 }
             }
@@ -1096,7 +1120,7 @@ fn transform_hotkey_clipboard(id: i32, src: &str) -> Option<(String, String, boo
 
 fn handle_global_hotkey(st: &ThreadLocalTray, id: i32) {
     if id == HK_TOGGLE_METHOD {
-        let next_method = {
+        let save_result: Result<InputMethod, String> = {
             let Ok(mut guard) = st.shared_cfg.lock() else {
                 return;
             };
@@ -1105,13 +1129,29 @@ fn handle_global_hotkey(st: &ThreadLocalTray, id: i32) {
             if let Ok(disk) = AppConfig::load_strict(&st.cfg_path) {
                 *guard = disk;
             }
-            guard.method = match guard.method {
+            let prev_method = guard.method;
+            let next = match prev_method {
                 InputMethod::Telex => InputMethod::SimpleTelex,
                 InputMethod::SimpleTelex => InputMethod::Vni,
                 InputMethod::Vni => InputMethod::Telex,
             };
-            let m = guard.method;
+            guard.method = next;
             if let Err(e) = guard.save(&st.cfg_path) {
+                guard.method = prev_method;
+                Err(e.to_string())
+            } else {
+                if let Ok(mut mt) = TRAY_CFG_MTIME.lock() {
+                    *mt = std::fs::metadata(&st.cfg_path)
+                        .and_then(|md| md.modified())
+                        .ok();
+                }
+                st.cfg_dirty.store(true, Ordering::SeqCst);
+                Ok(next)
+            }
+        };
+        let next_method = match save_result {
+            Ok(m) => m,
+            Err(e) => {
                 log_line(
                     LogLevel::Error,
                     "ultikey-gui",
@@ -1121,13 +1161,6 @@ fn handle_global_hotkey(st: &ThreadLocalTray, id: i32) {
                 show_tray_toast(st, "UltiKey", "Không lưu được config.json", true);
                 return;
             }
-            if let Ok(mut mt) = TRAY_CFG_MTIME.lock() {
-                *mt = std::fs::metadata(&st.cfg_path)
-                    .and_then(|md| md.modified())
-                    .ok();
-            }
-            st.cfg_dirty.store(true, Ordering::SeqCst);
-            m
         };
         apply_tray_icon(st, false);
         let name = match next_method {
@@ -1700,12 +1733,16 @@ fn ensure_silent_language_hotkey() {
             }
         }
         unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
             let _ = RegCloseKey(hkey);
-            let _ = PostMessageW(
-                Some(HWND_BROADCAST),
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
                 WM_SETTINGCHANGE,
                 WPARAM(0),
                 LPARAM(subkey.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                None,
             );
         }
     }
@@ -1841,6 +1878,20 @@ fn cloak_switcher_window(h: HWND) {
         .is_ok()
         {
             orig_attrs = Some((key.0, alpha, flags.0));
+        } else {
+            // Already layered via UpdateLayeredWindow / DirectComposition: do NOT call
+            // SetLayeredWindowAttributes (which would clobber per-pixel alpha with no way to
+            // restore the original surface). Use reversible off-screen placement instead.
+            list.push(CloakedSwitcher {
+                hwnd_raw: h.0 as isize,
+                orig_exstyle,
+                added_layered: false,
+                orig_attrs: None,
+                moved_from: None,
+            });
+            drop(list);
+            move_switcher_offscreen(h);
+            return;
         }
     } else {
         unsafe {
@@ -2115,6 +2166,12 @@ fn send_switch_chord_async_ex(
         .is_err()
     {
         WIN_SPACE_IN_FLIGHT.store(false, Ordering::SeqCst);
+        if let Some(h) = notify_hwnd {
+            unsafe {
+                let _ = KillTimer(Some(h), TIMER_SWITCHER_UNCLOAK);
+            }
+            let _ = release_switcher_suppression(true);
+        }
         return false;
     }
     true
@@ -4410,5 +4467,16 @@ mod tests {
         assert!(!app_hotkey_modifiers_match(ctrl_shift_z, true, true, true, false));
 
         assert!(!app_hotkey_modifiers_match(off, false, true, false, false));
+
+        // Verify keydown state machine: first press triggers, repeat swallows without double-trigger,
+        // and a lost key-up self-heals on the next plain 'z' so normal typing is never eaten.
+        let swallow_up = AtomicBool::new(false);
+        assert_eq!(step_app_hotkey_keydown(true, &swallow_up, true), (true, true));
+        assert_eq!(step_app_hotkey_keydown(true, &swallow_up, true), (true, false));
+        // Simulate lost Z key-up -> user types plain 'z' (matches = false) -> must pass through & clear flag.
+        assert_eq!(step_app_hotkey_keydown(false, &swallow_up, true), (false, false));
+        assert!(!swallow_up.load(Ordering::SeqCst));
+        // Next hotkey chord works immediately again.
+        assert_eq!(step_app_hotkey_keydown(true, &swallow_up, true), (true, true));
     }
 }
