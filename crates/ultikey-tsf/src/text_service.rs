@@ -1270,6 +1270,7 @@ impl UltiKeyTextService_Impl {
                 }
             }
         }
+        notify_tray_ve_state(false, false);
         Ok(())
     }
 }

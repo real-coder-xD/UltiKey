@@ -16,8 +16,8 @@ use ultikey_core::logger::{LogLevel, log_line};
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
-    VK_F6, VK_F7, VK_F8, VK_F9,
+    GetKeyboardLayout, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    UnregisterHotKey, VK_F6, VK_F7, VK_F8, VK_F9,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
@@ -25,11 +25,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, HICON, IsIconic,
-    IsWindowVisible, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetTimer,
-    ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, HICON, IsIconic, KillTimer, MSG, MSGFLT_ALLOW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, SetTimer, ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows_core::PCWSTR;
 
@@ -45,7 +45,9 @@ const WM_TRAY_VE_STATE: u32 = WM_APP + 54;
 const TRAY_UID: u32 = 0x554B;
 const TIMER_TRAY_RETRY: usize = 1;
 const TIMER_CFG_POLL: usize = 2;
+const TIMER_VE_POLL: usize = 3;
 const MAX_TRAY_RETRIES: u32 = 60;
+const LANGID_VIETNAMESE: usize = 0x042A;
 const HK_CLIP_AUTO_UNICODE: i32 = 1;
 const HK_CLIP_STRIP_ACCENTS: i32 = 2;
 const HK_CLIP_INVERT_CASE: i32 = 3;
@@ -62,7 +64,9 @@ static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static TRAY_RETRY_COUNT: AtomicU32 = AtomicU32::new(0);
 static HOTKEYS_REGISTERED_STATE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_VE_IS_VI: AtomicBool = AtomicBool::new(true);
-static ACTIVE_VE_KNOWN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_HKL_IS_VI: AtomicBool = AtomicBool::new(true);
+static LAST_SHOWN_IS_VI: AtomicBool = AtomicBool::new(true);
+static IGNORE_NEXT_LBUTTONUP: AtomicBool = AtomicBool::new(false);
 static TRAY_CFG_MTIME: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
 
 #[derive(Debug, Clone)]
@@ -245,8 +249,10 @@ pub fn spawn_tray(
                 .ok();
         }
         sync_global_hotkeys(&state);
+        poll_foreground_hkl(&state, false);
         unsafe {
             let _ = SetTimer(Some(hwnd), TIMER_CFG_POLL, 2000, None);
+            let _ = SetTimer(Some(hwnd), TIMER_VE_POLL, 300, None);
         }
         if apply_tray_icon(&state, true) {
             log_line(
@@ -516,6 +522,85 @@ fn handle_global_hotkey(st: &ThreadLocalTray, id: i32) {
     }
 }
 
+/// Detect whether the active foreground desktop window currently uses Windows Vietnamese layout (`0x042A`),
+/// ignoring the taskbar (`Shell_TrayWnd`) and UltiKey's own flyout so clicking the tray never flickers.
+fn poll_foreground_hkl(st: &ThreadLocalTray, refresh_icon: bool) {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return;
+    }
+    let mut cls_buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(fg, &mut cls_buf) } as usize;
+    if len > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..len]);
+        if cls == "Shell_TrayWnd"
+            || cls == "NotifyIconOverflowWindow"
+            || cls == "TopLevelWindowForOverflowXamlIsland"
+            || cls == "UltiKeyModernTrayFlyoutClass"
+        {
+            return;
+        }
+    }
+    let tid = unsafe { GetWindowThreadProcessId(fg, None) };
+    if tid == 0 {
+        return;
+    }
+    let hkl = unsafe { GetKeyboardLayout(tid) };
+    let is_vi_hkl = ((hkl.0 as usize) & 0xFFFF) == LANGID_VIETNAMESE;
+    let prev = ACTIVE_HKL_IS_VI.swap(is_vi_hkl, Ordering::SeqCst);
+    if is_vi_hkl && !prev {
+        // Switched back to VIE via Win+Space -> assume active unless TSF reports per-app E
+        ACTIVE_VE_IS_VI.store(true, Ordering::SeqCst);
+    }
+    if refresh_icon {
+        let global_enabled = st.shared_cfg.lock().map(|g| g.enabled).unwrap_or(true);
+        let effective_vi = global_enabled && is_vi_hkl && ACTIVE_VE_IS_VI.load(Ordering::SeqCst);
+        if effective_vi != LAST_SHOWN_IS_VI.load(Ordering::SeqCst) {
+            apply_tray_icon(st, false);
+        }
+    }
+}
+
+fn toggle_global_ve_from_tray(st: &ThreadLocalTray) {
+    if !ACTIVE_HKL_IS_VI.load(Ordering::SeqCst) {
+        show_tray_toast(
+            st,
+            "UltiKey",
+            "Windows đang ở bàn phím ENG — bấm Win + Space sang VIE để gõ tiếng Việt",
+            false,
+        );
+        return;
+    }
+    let next_enabled = {
+        let Ok(mut guard) = st.shared_cfg.lock() else {
+            return;
+        };
+        if let Ok(disk) = AppConfig::load_strict(&st.cfg_path) {
+            *guard = disk;
+        }
+        guard.enabled = !guard.enabled;
+        let next = guard.enabled;
+        if guard.save(&st.cfg_path).is_ok()
+            && let Ok(mut mt) = TRAY_CFG_MTIME.lock()
+        {
+            *mt = std::fs::metadata(&st.cfg_path)
+                .and_then(|md| md.modified())
+                .ok();
+        }
+        st.cfg_dirty.store(true, Ordering::SeqCst);
+        next
+    };
+    ACTIVE_VE_IS_VI.store(next_enabled, Ordering::SeqCst);
+    apply_tray_icon(st, false);
+    let note = if next_enabled {
+        "Đã bật gõ Tiếng Việt (V)"
+    } else {
+        "Đã chuyển sang Tiếng Anh (E)"
+    };
+    let _ = st.tx.send(TrayUiCommand::StatusNote(note.to_string()));
+    st.egui_ctx.request_repaint();
+}
+
 fn apply_tray_icon(st: &ThreadLocalTray, is_add: bool) -> bool {
     let (method, global_enabled) = st
         .shared_cfg
@@ -528,27 +613,25 @@ fn apply_tray_icon(st: &ThreadLocalTray, is_add: bool) -> bool {
         InputMethod::SimpleTelex => "Simple Telex",
         InputMethod::Vni => "VNI",
     };
-    let ve_known = ACTIVE_VE_KNOWN.load(Ordering::SeqCst);
-    let is_vi = global_enabled && ACTIVE_VE_IS_VI.load(Ordering::SeqCst);
-    let hicon = if !global_enabled {
+    let hkl_vi = ACTIVE_HKL_IS_VI.load(Ordering::SeqCst);
+    let is_vi = global_enabled && hkl_vi && ACTIVE_VE_IS_VI.load(Ordering::SeqCst);
+    LAST_SHOWN_IS_VI.store(is_vi, Ordering::SeqCst);
+
+    let hicon = if is_vi {
+        st.vi_icon.or(st.app_icon).unwrap_or_default()
+    } else {
         st.en_icon.or(st.app_icon).unwrap_or_default()
-    } else if ve_known {
-        if is_vi {
-            st.vi_icon.or(st.app_icon).unwrap_or_default()
-        } else {
-            st.en_icon.or(st.app_icon).unwrap_or_default()
-        }
-    } else {
-        st.app_icon.unwrap_or_default()
     };
-    let state_tag = if !global_enabled {
-        " · Tắt"
-    } else if ve_known {
-        if is_vi { " · V" } else { " · E" }
+    let state_tag = if is_vi {
+        "V · Tiếng Việt"
+    } else if !global_enabled {
+        "E · Tạm tắt"
+    } else if !hkl_vi {
+        "E · Windows ENG"
     } else {
-        ""
+        "E · Tiếng Anh"
     };
-    let tip = format!("UltiKey ({method_str}{state_tag}) · Nhấp mở cài đặt · Win+Space đổi Anh/Việt");
+    let tip = format!("UltiKey ({state_tag} · {method_str}) · Click đổi V/E · Đúp mở cài đặt");
 
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -598,20 +681,6 @@ fn show_gui_window(st: &ThreadLocalTray) {
     st.egui_ctx
         .send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
     st.egui_ctx.request_repaint();
-}
-
-fn toggle_gui_window(st: &ThreadLocalTray) {
-    if let Some(gui_hwnd) = find_gui_hwnd() {
-        let visible_and_open =
-            unsafe { IsWindowVisible(gui_hwnd).as_bool() && !IsIconic(gui_hwnd).as_bool() };
-        if visible_and_open {
-            unsafe {
-                let _ = ShowWindow(gui_hwnd, SW_HIDE);
-            }
-            return;
-        }
-    }
-    show_gui_window(st);
 }
 
 fn quit_gui_window(st: &ThreadLocalTray) {
@@ -688,9 +757,22 @@ unsafe extern "system" fn tray_wndproc(
             if ev == WM_RBUTTONUP {
                 show_modern_flyout();
             } else if ev == WM_LBUTTONUP {
+                if IGNORE_NEXT_LBUTTONUP.swap(false, Ordering::SeqCst) {
+                    return LRESULT(0);
+                }
                 tray_flyout::hide_flyout();
                 if let Some(st) = snapshot_tray() {
-                    toggle_gui_window(&st);
+                    toggle_global_ve_from_tray(&st);
+                }
+            } else if ev == WM_LBUTTONDBLCLK {
+                IGNORE_NEXT_LBUTTONUP.store(true, Ordering::SeqCst);
+                tray_flyout::hide_flyout();
+                if let Some(st) = snapshot_tray() {
+                    // Revert the toggle performed by the first click of the double-click and open GUI
+                    if ACTIVE_HKL_IS_VI.load(Ordering::SeqCst) {
+                        toggle_global_ve_from_tray(&st);
+                    }
+                    show_gui_window(&st);
                 }
             }
             LRESULT(0)
@@ -730,8 +812,10 @@ unsafe extern "system" fn tray_wndproc(
         WM_TRAY_VE_STATE => {
             let is_vi = wparam.0 != 0;
             let user_toggled = lparam.0 != 0;
-            ACTIVE_VE_KNOWN.store(true, Ordering::SeqCst);
             ACTIVE_VE_IS_VI.store(is_vi, Ordering::SeqCst);
+            if is_vi {
+                ACTIVE_HKL_IS_VI.store(true, Ordering::SeqCst);
+            }
             if let Some(st) = snapshot_tray() {
                 apply_tray_icon(&st, false);
                 if user_toggled {
@@ -746,7 +830,11 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_CFG_POLL {
+            if wparam.0 == TIMER_VE_POLL {
+                if let Some(st) = snapshot_tray() {
+                    poll_foreground_hkl(&st, true);
+                }
+            } else if wparam.0 == TIMER_CFG_POLL {
                 if let Some(st) = snapshot_tray() {
                     poll_external_config_in_tray(&st);
                 }
@@ -787,6 +875,7 @@ unsafe extern "system" fn tray_wndproc(
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
                 let _ = KillTimer(Some(hwnd), TIMER_CFG_POLL);
+                let _ = KillTimer(Some(hwnd), TIMER_VE_POLL);
             }
             tray_flyout::destroy_flyout();
             if let Ok(mut guard) = TRAY_CTX.lock()

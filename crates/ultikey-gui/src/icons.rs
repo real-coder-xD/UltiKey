@@ -119,7 +119,7 @@ fn render_keycap_icon(
 
         let face = to_wide_null("Segoe UI");
         let font = CreateFontW(
-            -(size * 22 / 32),
+            -(size * 24 / 32),
             0,
             0,
             0,
@@ -206,28 +206,29 @@ fn render_brand_icon(size: i32) -> Option<(HICON, Vec<u8>)> {
     render_keycap_icon(size, "U", bg, bg, COLORREF(0x00FFFFFF))
 }
 
-/// Render a high-contrast owned `HICON` for live Vietnamese (`V` dark keycap) vs English (`E` light keycap)
-/// tray state feedback. Caller owns the returned `HICON` and must free it with `DestroyIcon` on exit.
+/// Render a classic high-contrast owned `HICON` for live Vietnamese (red `V`) vs English (blue `E`)
+/// system tray feedback matching UniKey/EVKey visual conventions on both Light & Dark taskbars.
+/// Caller owns the returned `HICON` and must free it with `DestroyIcon` on exit.
 pub fn render_ve_tray_icon(vietnamese: bool) -> Option<HICON> {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
     if vietnamese {
-        // Bold obsidian-dark keycap + crisp white "V"
+        // Classic Vietnamese crimson-red badge (RGB 220,38,38) + crisp white "V"
         render_keycap_icon(
             size,
             "V",
-            COLORREF(0x0024201E),
-            COLORREF(0x0024201E),
-            COLORREF(0x00FFFFFF),
+            COLORREF(0x0026_26DC),
+            COLORREF(0x001C_1CB9),
+            COLORREF(0x00FF_FFFF),
         )
         .map(|(h, _)| h)
     } else {
-        // Light slate keycap + dark charcoal border & "E" (distinct at 16x16 on Light & Dark taskbars)
+        // Classic English royal-blue badge (RGB 37,99,235) + crisp white "E"
         render_keycap_icon(
             size,
             "E",
-            COLORREF(0x00ECE8E6),
-            COLORREF(0x006A6460),
-            COLORREF(0x00262220),
+            COLORREF(0x00EB_6325),
+            COLORREF(0x00D8_4E1D),
+            COLORREF(0x00FF_FFFF),
         )
         .map(|(h, _)| h)
     }
