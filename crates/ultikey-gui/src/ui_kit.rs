@@ -361,7 +361,7 @@ pub fn icon_action_button(
             }
             ButtonTone::Danger => {
                 let f = if resp.hovered() {
-                    Color32::from_rgba_unmultiplied(220, 38, 38, 36)
+                    Color32::from_rgba_premultiplied(116, 24, 28, 120)
                 } else {
                     p.vi_red_soft
                 };
@@ -404,13 +404,30 @@ pub fn icon_action_button(
     resp
 }
 
-/// Crisp vector live status dot with soft outer glow ring.
+/// Crisp vector live status dot with true-premultiplied feathered glow (zero neon halo over glass).
 pub fn status_dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let halo = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 45);
-        ui.painter().circle_filled(rect.center(), 5.5, halo);
-        ui.painter().circle_filled(rect.center(), 3.2, color);
+        let c = rect.center();
+        let premul = |a: u8| {
+            let a_u32 = a as u32;
+            Color32::from_rgba_premultiplied(
+                ((color.r() as u32 * a_u32 + 127) / 255) as u8,
+                ((color.g() as u32 * a_u32 + 127) / 255) as u8,
+                ((color.b() as u32 * a_u32 + 127) / 255) as u8,
+                a,
+            )
+        };
+        // Two-step soft feathered halo (r,g,b <= a so it blends subtly on frosted glass)
+        ui.painter().circle_filled(c, 5.4, premul(20));
+        ui.painter().circle_filled(c, 4.2, premul(36));
+        ui.painter().circle_filled(c, 3.1, color);
+        // Subtle top-left specular gleam for jewel-like depth
+        ui.painter().circle_filled(
+            pos2(c.x - 0.85, c.y - 0.85),
+            0.95,
+            Color32::from_rgba_premultiplied(88, 88, 88, 92),
+        );
     }
 }
 
