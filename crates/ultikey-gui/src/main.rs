@@ -169,6 +169,7 @@ struct UltiKeyApp {
     force_quit: Arc<AtomicBool>,
     started_minimized_applied: bool,
     start_minimized: bool,
+    gui_hwnd: Option<HWND>,
     titlebar_styled: bool,
 }
 
@@ -248,6 +249,7 @@ impl UltiKeyApp {
             force_quit,
             started_minimized_applied: false,
             start_minimized,
+            gui_hwnd: None,
             titlebar_styled: false,
         }
     }
@@ -515,6 +517,7 @@ impl UltiKeyApp {
                 TrayUiCommand::ShowWindow => {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    ctx.request_repaint_after(Duration::from_millis(60));
                 }
                 TrayUiCommand::StatusNote(note) => {
                     self.status_msg = note;
@@ -717,11 +720,25 @@ impl eframe::App for UltiKeyApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.titlebar_styled {
+        if self.gui_hwnd.is_none() {
             let title_w = to_wide_null(GUI_WINDOW_TITLE);
             if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) } {
+                self.gui_hwnd = Some(hwnd);
+            }
+        }
+        if let Some(hwnd) = self.gui_hwnd {
+            if !self.titlebar_styled {
                 apply_white_light_titlebar(hwnd);
                 self.titlebar_styled = true;
+                ctx.request_repaint_after(Duration::from_millis(60));
+            } else {
+                // winit's WindowFlags::apply_diff re-applies WS_CAPTION | WS_SYSMENU whenever
+                // visibility/maximize state changes; re-strip immediately if restored.
+                let strip_mask = WS_CAPTION.0 | WS_SYSMENU.0;
+                let cur_style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+                if (cur_style & strip_mask) != 0 {
+                    apply_white_light_titlebar(hwnd);
+                }
             }
         }
 
