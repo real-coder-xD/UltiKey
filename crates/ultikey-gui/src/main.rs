@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use tray::{
     GUI_WINDOW_TITLE, TRAY_WINDOW_CLASS, TrayController, TrayUiCommand, WM_TRAY_SHOW_EXISTING,
-    spawn_tray,
+    set_gui_needs_initial_center, spawn_tray,
 };
 use ui_kit::{
     ActionIcon, ButtonTone, NavIcon, Palette, app_preset_chip, apply_visuals, card_divider,
@@ -47,20 +47,26 @@ use ultikey_core::logger::{
 use ultikey_core::{InputMethod, ToneStyle};
 use updater::{CURRENT_VERSION, ReleaseInfo, check_latest_release};
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM,
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
-    PostMessageW, WM_SETICON,
+    AllowSetForegroundWindow, FindWindowW, GetCursorPos, GetWindowThreadProcessId, ICON_BIG,
+    ICON_SMALL, PostMessageW, WM_SETICON,
 };
 use windows_core::PCWSTR;
 
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\UltiKeyModernControlPanelMutex";
+const MAIN_WINDOW_W: f32 = 960.0;
+const MAIN_WINDOW_H: f32 = 580.0;
 
 const PRESET_DEV_APPS: &[(&str, &str)] = &[
     ("VS Code", "code.exe"),
@@ -2850,6 +2856,35 @@ fn apply_white_light_titlebar(hwnd: HWND) {
     }
 }
 
+/// Compute the centered logical top-left position for a window of size `(logical_w, logical_h)`
+/// inside the active monitor's taskbar-excluded work area (`rcWork`).
+fn centered_work_area_position(logical_w: f32, logical_h: f32) -> Option<[f32; 2]> {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return None;
+        }
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let scale = (dpi_x as f32 / 96.0).max(1.0);
+        let work = mi.rcWork;
+        let work_w = (work.right - work.left) as f32 / scale;
+        let work_h = (work.bottom - work.top) as f32 / scale;
+        let work_x = work.left as f32 / scale;
+        let work_y = work.top as f32 / scale;
+        let x = work_x + ((work_w - logical_w) * 0.5).max(0.0);
+        let y = work_y + ((work_h - logical_h) * 0.5).max(0.0);
+        Some([x.round(), y.round()])
+    }
+}
+
 fn main() {
     install_panic_hook("ultikey-gui");
     let start_minimized = std::env::args().any(|a| a == "--minimized");
@@ -2889,12 +2924,18 @@ fn main() {
         "Launching modern UltiKey GUI",
     );
 
+    set_gui_needs_initial_center(start_minimized);
+
     let mut viewport = ViewportBuilder::default()
         .with_title(GUI_WINDOW_TITLE)
         .with_decorations(false)
-        .with_inner_size([960.0, 580.0])
+        .with_inner_size([MAIN_WINDOW_W, MAIN_WINDOW_H])
         .with_min_inner_size([800.0, 470.0])
         .with_resizable(true);
+
+    if let Some(pos) = centered_work_area_position(MAIN_WINDOW_W, MAIN_WINDOW_H) {
+        viewport = viewport.with_position(pos);
+    }
 
     if let Some(icon) = icons::create_window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -2902,6 +2943,7 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport,
+        centered: true,
         persist_window: false,
         ..Default::default()
     };

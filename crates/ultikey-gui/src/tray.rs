@@ -19,7 +19,11 @@ use ultikey_core::converter::{
 };
 use ultikey_core::logger::{LogLevel, log_line};
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    COLORREF, CloseHandle, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{
@@ -63,9 +67,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowExW, FindWindowW,
     GUITHREADINFO, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetWindowThreadProcessId, HICON, HWND_BROADCAST, IsIconic, IsWindow, KillTimer, LWA_ALPHA, MSG,
-    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+    GetWindowRect, GetWindowThreadProcessId, HICON, HWND_BROADCAST, IsIconic, IsWindow, KillTimer,
+    LWA_ALPHA, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
     WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY,
     WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_POPUP,
@@ -2902,6 +2907,45 @@ fn find_gui_hwnd() -> Option<HWND> {
     unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())).ok() }
 }
 
+static GUI_NEEDS_INITIAL_CENTER: AtomicBool = AtomicBool::new(false);
+
+pub fn set_gui_needs_initial_center(needs_center: bool) {
+    GUI_NEEDS_INITIAL_CENTER.store(needs_center, Ordering::SeqCst);
+}
+
+fn center_hwnd_on_active_monitor(hwnd: HWND) {
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let win_w = (wr.right - wr.left).max(1);
+        let win_h = (wr.bottom - wr.top).max(1);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let x = work.left + ((work.right - work.left) - win_w) / 2;
+        let y = work.top + ((work.bottom - work.top) - win_h) / 2;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x.max(work.left),
+            y.max(work.top),
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// Unhide & focus the eframe GUI window directly via Win32 `ShowWindow` + `SetForegroundWindow`
 /// (bypasses the winit hidden-window repaint stall where `ViewportCommand::Visible(true)` never flushes).
 fn show_gui_window(st: &ThreadLocalTray) {
@@ -2909,6 +2953,9 @@ fn show_gui_window(st: &ThreadLocalTray) {
     let _ = st.tx.send(TrayUiCommand::ShowWindow);
     if let Some(gui_hwnd) = find_gui_hwnd() {
         unsafe {
+            if GUI_NEEDS_INITIAL_CENTER.swap(false, Ordering::SeqCst) {
+                center_hwnd_on_active_monitor(gui_hwnd);
+            }
             if IsIconic(gui_hwnd).as_bool() {
                 let _ = ShowWindow(gui_hwnd, SW_RESTORE);
             } else {
