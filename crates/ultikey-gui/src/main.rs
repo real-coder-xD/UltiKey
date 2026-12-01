@@ -65,10 +65,10 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CS_DROPSHADOW, FindWindowW, GCL_STYLE, GWL_STYLE, GetClassLongPtrW,
-    GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, PostMessageW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW,
-    SetWindowLongPtrW, SetWindowPos, WM_SETICON, WS_CAPTION, WS_SYSMENU,
+    AllowSetForegroundWindow, FindWindowW, GWL_STYLE, GetCursorPos, GetWindowLongPtrW,
+    GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_SETICON, WS_CAPTION,
+    WS_SYSMENU,
 };
 use windows_core::{PCSTR, PCWSTR};
 
@@ -1064,15 +1064,6 @@ fn apply_white_light_titlebar(hwnd: HWND) {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-        // Add CS_DROPSHADOW so borderless windows get an outer soft drop shadow on Windows 10 too
-        let cls_style = GetClassLongPtrW(hwnd, GCL_STYLE);
-        if (cls_style as u32 & CS_DROPSHADOW.0) == 0 {
-            let _ = SetClassLongPtrW(
-                hwnd,
-                GCL_STYLE,
-                (cls_style | CS_DROPSHADOW.0 as usize) as isize,
             );
         }
         let _ = DwmSetWindowAttribute(
