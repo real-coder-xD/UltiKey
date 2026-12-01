@@ -32,29 +32,30 @@ pub struct Palette {
 impl Palette {
     pub fn light() -> Self {
         Self {
-            // Layered frosted-glass translucency over live Windows DWM blur-behind / Acrylic:
-            // bg_card (152) over bg_canvas (178) composites to ~88% effective opacity so soft
-            // backdrop blur glows gently through every card while keeping typography razor-sharp.
-            bg_titlebar: Color32::from_rgba_unmultiplied(255, 255, 255, 184),
-            bg_canvas: Color32::from_rgba_unmultiplied(244, 246, 250, 178),
-            bg_sidebar: Color32::from_rgba_unmultiplied(252, 253, 255, 174),
-            bg_footer: Color32::from_rgba_unmultiplied(250, 251, 253, 184),
-            bg_card: Color32::from_rgba_unmultiplied(255, 255, 255, 152),
-            bg_input: Color32::from_rgba_unmultiplied(238, 241, 246, 168),
-            bg_hover: Color32::from_rgba_unmultiplied(226, 230, 238, 185),
-            border: Color32::from_rgba_unmultiplied(192, 198, 210, 180),
-            divider: Color32::from_rgba_unmultiplied(204, 210, 220, 165),
-            text_primary: Color32::from_rgb(24, 24, 27),
-            text_secondary: Color32::from_rgb(82, 82, 91),
-            text_muted: Color32::from_rgb(113, 113, 122),
-            accent: Color32::from_rgb(74, 77, 82),
-            accent_soft: Color32::from_rgba_unmultiplied(74, 77, 82, 24),
-            vi_red: Color32::from_rgb(220, 38, 38),
-            vi_red_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 24),
-            en_blue: Color32::from_rgb(82, 82, 91),
+            // Balanced frosted-glass translucency over live Windows DWM blur-behind / Acrylic:
+            // - Sidebar (118) / Canvas (128) let ~50% real blurred backdrop shine through
+            // - Cards (96) over Canvas (128) composite to ~69% frosted glass (~31% live blur
+            //   visible right through each card) while darker inks keep contrast crisp & readable.
+            bg_titlebar: Color32::from_rgba_unmultiplied(255, 255, 255, 132),
+            bg_canvas: Color32::from_rgba_unmultiplied(242, 245, 250, 128),
+            bg_sidebar: Color32::from_rgba_unmultiplied(252, 253, 255, 118),
+            bg_footer: Color32::from_rgba_unmultiplied(250, 251, 253, 132),
+            bg_card: Color32::from_rgba_unmultiplied(255, 255, 255, 96),
+            bg_input: Color32::from_rgba_unmultiplied(255, 255, 255, 108),
+            bg_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 148),
+            border: Color32::from_rgba_unmultiplied(110, 120, 138, 82),
+            divider: Color32::from_rgba_unmultiplied(110, 120, 138, 56),
+            text_primary: Color32::from_rgb(17, 19, 24),
+            text_secondary: Color32::from_rgb(51, 56, 66),
+            text_muted: Color32::from_rgb(75, 82, 96),
+            accent: Color32::from_rgb(52, 56, 64),
+            accent_soft: Color32::from_rgba_unmultiplied(52, 56, 64, 28),
+            vi_red: Color32::from_rgb(212, 32, 38),
+            vi_red_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 32),
+            en_blue: Color32::from_rgb(68, 72, 82),
             ok_green: Color32::from_rgb(22, 163, 74),
             warn_amber: Color32::from_rgb(180, 83, 9),
-            switch_off: Color32::from_rgb(206, 210, 218),
+            switch_off: Color32::from_rgb(196, 202, 212),
         }
     }
 }
@@ -159,10 +160,10 @@ pub fn section_card(ui: &mut Ui, p: &Palette, title: Option<&str>, add_contents:
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(5))
         .shadow(Shadow {
-            offset: [0, 3],
-            blur: 14,
+            offset: [0, 4],
+            blur: 16,
             spread: 0,
-            color: Color32::from_black_alpha(18),
+            color: Color32::from_black_alpha(26),
         })
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
@@ -708,7 +709,7 @@ pub fn nav_item(ui: &mut Ui, p: &Palette, icon: NavIcon, label: &str, active: bo
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 130),
             );
             ui.painter().rect_stroke(
                 rect,

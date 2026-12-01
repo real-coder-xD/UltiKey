@@ -51,11 +51,11 @@ use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMNCRP_ENABLED,
-    DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_NCRENDERING_POLICY,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmExtendFrameIntoClientArea,
-    DwmSetWindowAttribute,
+    DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+    DWMNCRP_ENABLED, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+    DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -580,7 +580,7 @@ impl UltiKeyApp {
             InputMethod::Vni => "VNI",
         };
         egui::Frame::new()
-            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 162))
+            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 110))
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(CornerRadius::same(5))
             .shadow(egui::Shadow {
@@ -1001,8 +1001,8 @@ fn enable_win10_blur_behind(hwnd: HWND) -> bool {
         };
         let set_wca: SetWcaFn = std::mem::transmute(proc);
         let mut accent = AccentPolicy {
-            accent_state: 3, // ACCENT_ENABLE_BLURBEHIND (smooth frosted blur, zero Win10 drag stutter)
-            accent_flags: 2,
+            accent_state: 3, // ACCENT_ENABLE_BLURBEHIND (real DWM Gaussian blur, zero Win10 drag stutter)
+            accent_flags: 0,
             gradient_color: 0,
             animation_id: 0,
         };
@@ -1047,6 +1047,13 @@ fn apply_white_light_titlebar(hwnd: HWND) {
             (&nc_policy as *const u32).cast(),
             std::mem::size_of_val(&nc_policy) as u32,
         );
+        // Clear winit's empty-region DwmEnableBlurBehindWindow(TRUE) so DWM applies real full-window blur
+        let clear_bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE,
+            fEnable: false.into(),
+            ..Default::default()
+        };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &clear_bb);
         let _ = DwmExtendFrameIntoClientArea(hwnd, &sheet_of_glass);
         let _ = DwmSetWindowAttribute(
             hwnd,
