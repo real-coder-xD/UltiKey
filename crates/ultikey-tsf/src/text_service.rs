@@ -1165,13 +1165,16 @@ impl UltiKeyTextService_Impl {
         // 2b. Enter & Tab while composing: always commit cleanly inside OnKeyDown first so CUAS
         //     hosts (e.g. File Explorer New Folder / Rename) flush GCS_RESULTSTR into the Edit
         //     buffer before seeing Enter/Tab. Re-emit the trigger key afterward unless a
-        //     multi-line or `{cursor}` macro intentionally swallows it.
+        //     multi-line (including dynamic `{clip}` with newlines) or `{cursor}` macro swallows it.
         if self.is_composing() && (vk == VK_RETURN.0 || vk == VK_TAB.0) {
-            let swallow_trigger =
+            let swallow_template =
                 self.pending_macro_is_multiline() || self.pending_macro_has_cursor();
-            let (committed, left_steps, _) = self.finalize_buffer_with_boundary(None, true);
+            let (committed, left_steps, has_cursor) =
+                self.finalize_buffer_with_boundary(None, true);
+            let swallow_expanded =
+                swallow_template || has_cursor || left_steps > 0 || committed.contains('\n');
             self.commit_text_cleanly(context, committed, left_steps);
-            if !swallow_trigger {
+            if !swallow_expanded {
                 forward_commit_trigger_key(VIRTUAL_KEY(vk), lparam);
             }
             return true;
@@ -1445,9 +1448,29 @@ impl ITfThreadMgrEventSink_Impl for UltiKeyTextService_Impl {
     fn OnSetFocus(
         &self,
         _pdimfocus: windows_core::Ref<'_, ITfDocumentMgr>,
-        _pdimprevfocus: windows_core::Ref<'_, ITfDocumentMgr>,
+        pdimprevfocus: windows_core::Ref<'_, ITfDocumentMgr>,
     ) -> Result<()> {
         guard("ThreadMgr.OnSetFocus", || {
+            // Finalize & end any open composition on the losing focus context (e.g. clicking
+            // outside an Explorer inline Rename box or clicking a dialog button with the mouse)
+            // so the last underlined word is never orphaned or dropped on blur.
+            let has_open_comp = self.is_composing()
+                || self.state.borrow().slot.borrow().composition.is_some();
+            if has_open_comp
+                && let Some(prev_dim) = pdimprevfocus.as_ref()
+                && let Ok(prev_ctx) = unsafe { prev_dim.GetTop() }
+            {
+                self.commit_if_composing(&prev_ctx, false);
+                if self.state.borrow().slot.borrow().composition.is_some() {
+                    let _ = self.run_edit(
+                        &prev_ctx,
+                        TF_ES_SYNC | TF_ES_READWRITE,
+                        EditOp::CommitAndEnd {
+                            final_text: String::new(),
+                        },
+                    );
+                }
+            }
             let mut st = self.state.borrow_mut();
             st.engine.reset_all();
             st.macro_buf.clear();

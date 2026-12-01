@@ -2606,6 +2606,7 @@ impl eframe::App for UltiKeyApp {
         // completely immune to Windows Accent Color / Dark Mode title bar override).
         egui::TopBottomPanel::top("ultikey_custom_titlebar")
             .exact_height(34.0)
+            .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(egui::Color32::WHITE))
             .show(ctx, |ui| {
                 if custom_white_titlebar(ui, ctx, &p, GUI_WINDOW_TITLE) {
@@ -2682,27 +2683,27 @@ impl eframe::App for UltiKeyApp {
             egui::StrokeKind::Inside,
         );
 
-        // Left navigation sidebar
+        // Left navigation sidebar (single 1px right separator line; no 4-sided frame stroke doubling outer/titlebar border)
         egui::SidePanel::left("ultikey_sidebar")
             .exact_width(196.0)
             .resizable(false)
+            .show_separator_line(true)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_sidebar)
-                    .stroke(Stroke::new(1.0_f32, p.border))
                     .inner_margin(Margin::symmetric(12, 10)),
             )
             .show(ctx, |ui| {
                 self.render_sidebar(ui, ctx, &p);
             });
 
-        // Slim status footer bar
+        // Slim status footer bar (single 1px top separator line; no 4-sided frame stroke doubling outer/sidebar border)
         egui::TopBottomPanel::bottom("ultikey_footer")
             .exact_height(32.0)
+            .show_separator_line(true)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_sidebar)
-                    .stroke(Stroke::new(1.0_f32, p.border))
                     .inner_margin(Margin::symmetric(16, 6)),
             )
             .show(ctx, |ui| {

@@ -77,8 +77,18 @@ impl ITfEditSession_Impl for UltiKeyEditSession_Impl {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionClearState {
+    /// Selection was non-empty and has been explicitly deleted + collapsed.
+    ClearedNonEmpty,
+    /// Selection was queried and confirmed already empty (safe to use `TF_IAS_QUERYONLY`).
+    AlreadyEmpty,
+    /// Host did not return a readable selection (fall back to zero-flag `InsertTextAtSelection`).
+    Unknown,
+}
+
 impl UltiKeyEditSession_Impl {
-    fn clear_non_empty_selection(&self, ec: u32) {
+    fn clear_non_empty_selection(&self, ec: u32) -> SelectionClearState {
         let mut sels = [TF_SELECTION {
             range: std::mem::ManuallyDrop::new(None),
             style: TF_SELECTIONSTYLE {
@@ -93,18 +103,22 @@ impl UltiKeyEditSession_Impl {
         };
         let range_opt = unsafe { std::mem::ManuallyDrop::take(&mut sels[0].range) };
         if res.is_err() || fetched == 0 {
-            return;
+            return SelectionClearState::Unknown;
         }
         let Some(sel_range) = range_opt else {
-            return;
+            return SelectionClearState::Unknown;
         };
-        let is_empty = unsafe { sel_range.IsEmpty(ec).unwrap_or(BOOL(1)).as_bool() };
-        if !is_empty {
-            unsafe {
-                let _ = sel_range.SetText(ec, 0, &[]);
-            }
-            let _ = self.set_caret_at_range_end(ec, &sel_range);
+        let Ok(empty_flag) = (unsafe { sel_range.IsEmpty(ec) }) else {
+            return SelectionClearState::Unknown;
+        };
+        if empty_flag.as_bool() {
+            return SelectionClearState::AlreadyEmpty;
         }
+        unsafe {
+            let _ = sel_range.SetText(ec, 0, &[]);
+        }
+        let _ = self.set_caret_at_range_end(ec, &sel_range);
+        SelectionClearState::ClearedNonEmpty
     }
 
     fn ensure_composition(&self, ec: u32) -> Result<ITfComposition> {
@@ -113,14 +127,24 @@ impl UltiKeyEditSession_Impl {
         }
 
         // Delete any active selection (e.g. F2 rename, Ctrl+A, mouse highlight) before opening
-        // a composition so hosts never keep the old selected text alongside the newly typed word.
-        self.clear_non_empty_selection(ec);
+        // a composition. When selection is already empty (normal typing), keep `TF_IAS_QUERYONLY`
+        // so Chrome/Word/Excel/Notion never receive a spurious empty document mutation per word.
+        let sel_state = self.clear_non_empty_selection(ec);
 
         let insert_at_sel: ITfInsertAtSelection = self.context.cast()?;
         let range = unsafe {
-            insert_at_sel
-                .InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &[])
-                .or_else(|_| insert_at_sel.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]))?
+            match sel_state {
+                SelectionClearState::AlreadyEmpty => {
+                    insert_at_sel.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])?
+                }
+                SelectionClearState::ClearedNonEmpty | SelectionClearState::Unknown => {
+                    insert_at_sel
+                        .InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &[])
+                        .or_else(|_| {
+                            insert_at_sel.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])
+                        })?
+                }
+            }
         };
         let ctx_comp: ITfContextComposition = self.context.cast()?;
         let comp = unsafe { ctx_comp.StartComposition(ec, &range, &self.sink)? };
