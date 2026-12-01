@@ -32,31 +32,30 @@ pub struct Palette {
 impl Palette {
     pub fn light() -> Self {
         Self {
-            // True premultiplied RGBA (r,g,b <= a) so OpenGL `ONE, ONE_MINUS_SRC_ALPHA` stacking
-            // never clips RGB to 255 before DWM composites the live Windows blur-behind backdrop.
-            // - Canvas (A=136) lets ~47% blurred backdrop through
-            // - Card (A=80) stacked over Canvas (A=136) composites to A=173 (~68% frosted glass),
-            //   so ~32% of the blurred backdrop visibly glows through inside every card.
-            bg_titlebar: Color32::from_rgba_premultiplied(140, 142, 146, 148),
-            bg_canvas: Color32::from_rgba_premultiplied(128, 130, 135, 138),
-            bg_sidebar: Color32::from_rgba_premultiplied(132, 134, 138, 140),
-            bg_footer: Color32::from_rgba_premultiplied(140, 142, 146, 148),
-            bg_card: Color32::from_rgba_premultiplied(80, 80, 82, 84),
-            bg_input: Color32::from_rgba_premultiplied(54, 57, 64, 68),
-            bg_hover: Color32::from_rgba_premultiplied(94, 96, 102, 106),
-            border: Color32::from_rgba_premultiplied(52, 58, 70, 76),
-            divider: Color32::from_rgba_premultiplied(34, 38, 46, 52),
-            text_primary: Color32::from_rgb(17, 19, 24),
-            text_secondary: Color32::from_rgb(46, 50, 60),
-            text_muted: Color32::from_rgb(68, 74, 86),
-            accent: Color32::from_rgb(48, 52, 60),
-            accent_soft: Color32::from_rgba_premultiplied(28, 32, 40, 38),
-            vi_red: Color32::from_rgb(208, 30, 36),
-            vi_red_soft: Color32::from_rgba_premultiplied(72, 14, 18, 74),
-            en_blue: Color32::from_rgb(64, 68, 78),
+            // Bright Light frosted glass using strict premultiplied RGBA (r,g,b <= a):
+            // - Outer Canvas (A=196, ~77%) & Sidebar (A=200, ~78%) stay bright, crisp light glass
+            // - Card (A=112) stacked on Canvas composites to A=222 (~87%, RGB=217 < 255), so
+            //   cards glow brightly like frosted white glass while still showing real live blur inside.
+            bg_titlebar: Color32::from_rgba_premultiplied(198, 200, 204, 204),
+            bg_canvas: Color32::from_rgba_premultiplied(186, 189, 194, 196),
+            bg_sidebar: Color32::from_rgba_premultiplied(194, 196, 200, 200),
+            bg_footer: Color32::from_rgba_premultiplied(198, 200, 204, 204),
+            bg_card: Color32::from_rgba_premultiplied(112, 112, 112, 112),
+            bg_input: Color32::from_rgba_premultiplied(96, 99, 106, 108),
+            bg_hover: Color32::from_rgba_premultiplied(134, 138, 146, 148),
+            border: Color32::from_rgba_premultiplied(78, 84, 96, 92),
+            divider: Color32::from_rgba_premultiplied(64, 70, 82, 58),
+            text_primary: Color32::from_rgb(20, 22, 27),
+            text_secondary: Color32::from_rgb(58, 62, 72),
+            text_muted: Color32::from_rgb(86, 92, 104),
+            accent: Color32::from_rgb(58, 62, 70),
+            accent_soft: Color32::from_rgba_premultiplied(32, 36, 44, 42),
+            vi_red: Color32::from_rgb(214, 34, 40),
+            vi_red_soft: Color32::from_rgba_premultiplied(88, 22, 26, 90),
+            en_blue: Color32::from_rgb(72, 76, 86),
             ok_green: Color32::from_rgb(22, 163, 74),
             warn_amber: Color32::from_rgb(180, 83, 9),
-            switch_off: Color32::from_rgb(188, 194, 206),
+            switch_off: Color32::from_rgb(198, 204, 214),
         }
     }
 }
@@ -710,7 +709,7 @@ pub fn nav_item(ui: &mut Ui, p: &Palette, icon: NavIcon, label: &str, active: bo
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(4),
-                Color32::from_rgba_premultiplied(78, 78, 80, 80),
+                Color32::from_rgba_premultiplied(104, 104, 104, 104),
             );
             ui.painter().rect_stroke(
                 rect,

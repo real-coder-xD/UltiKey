@@ -580,7 +580,7 @@ impl UltiKeyApp {
             InputMethod::Vni => "VNI",
         };
         egui::Frame::new()
-            .fill(egui::Color32::from_rgba_premultiplied(78, 78, 80, 80))
+            .fill(egui::Color32::from_rgba_premultiplied(104, 104, 104, 104))
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(CornerRadius::same(5))
             .shadow(egui::Shadow {
