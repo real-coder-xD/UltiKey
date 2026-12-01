@@ -569,7 +569,14 @@ impl UltiKeyApp {
                                         )
                                         .clicked()
                                         {
+                                        if dl_url.starts_with("https://") {
                                             let _ = Command::new("explorer.exe").arg(&dl_url).spawn();
+                                        } else {
+                                            self.status_msg =
+                                                "Liên kết tải về không hợp lệ (chỉ cho phép HTTPS)"
+                                                    .to_string();
+                                            self.status_ok = false;
+                                        }
                                         }
                                     },
                                 );

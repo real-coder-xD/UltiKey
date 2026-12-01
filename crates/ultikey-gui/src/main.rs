@@ -262,7 +262,9 @@ impl UltiKeyApp {
             && let Ok(loaded) = AppConfig::load_strict(&self.cfg_path)
         {
             self.cfg_mtime = disk_mtime;
-            self.update_repo_input = loaded.update_repo.clone();
+            if loaded.update_repo != self.cfg.update_repo {
+                self.update_repo_input = loaded.update_repo.clone();
+            }
             self.cfg = loaded.clone();
             if let Ok(mut g) = self.shared_cfg.lock() {
                 *g = loaded;
@@ -280,8 +282,10 @@ impl UltiKeyApp {
 
     fn pull_shared_config(&mut self) {
         if let Ok(g) = self.shared_cfg.lock() {
+            if g.update_repo != self.cfg.update_repo {
+                self.update_repo_input = g.update_repo.clone();
+            }
             self.cfg = g.clone();
-            self.update_repo_input = self.cfg.update_repo.clone();
         }
     }
 
@@ -718,26 +722,34 @@ impl eframe::App for UltiKeyApp {
         self.poll_external_config();
         self.drain_tray_events(ctx);
         self.poll_file_dialog();
-        if let Some(rx) = &self.update_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.update_checking = false;
-            match &res {
-                Ok(info) if info.is_newer => {
-                    self.status_msg = format!("Có phiên bản mới: {}", info.tag);
-                    self.status_ok = true;
+        match self.update_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(res)) => {
+                self.update_checking = false;
+                match &res {
+                    Ok(info) if info.is_newer => {
+                        self.status_msg = format!("Có phiên bản mới: {}", info.tag);
+                        self.status_ok = true;
+                    }
+                    Ok(info) => {
+                        self.status_msg =
+                            format!("UltiKey đang ở phiên bản mới nhất ({})", info.tag);
+                        self.status_ok = true;
+                    }
+                    Err(e) => {
+                        self.status_msg = e.clone();
+                        self.status_ok = false;
+                    }
                 }
-                Ok(info) => {
-                    self.status_msg = format!("UltiKey đang ở phiên bản mới nhất ({})", info.tag);
-                    self.status_ok = true;
-                }
-                Err(e) => {
-                    self.status_msg = e.clone();
-                    self.status_ok = false;
-                }
+                self.update_result = Some(res);
+                self.update_rx = None;
             }
-            self.update_result = Some(res);
-            self.update_rx = None;
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.update_checking = false;
+                self.update_rx = None;
+                self.status_msg = "Kiểm tra cập nhật bị gián đoạn".to_string();
+                self.status_ok = false;
+            }
+            _ => {}
         }
 
         let p = Palette::light();

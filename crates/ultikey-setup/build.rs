@@ -36,10 +36,12 @@ fn main() {
         return;
     }
 
-    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg=/MANIFESTUAC:NO");
+    // Link UAC requireAdministrator manifest + icon ONLY onto the real `ultikey-setup` binary
+    // (not test harnesses), so `cargo test` runs unelevated while `UltiKeySetup.exe` stays elevated.
+    println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+    println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
     println!(
-        "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
+        "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
         manifest_path.display()
     );
 
@@ -64,7 +66,7 @@ fn main() {
             .status();
 
         if matches!(status, Ok(s) if s.success()) && res_file.is_file() {
-            println!("cargo:rustc-link-arg={}", res_file.display());
+            println!("cargo:rustc-link-arg-bins={}", res_file.display());
         }
     }
 }

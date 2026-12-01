@@ -1,9 +1,7 @@
 // Rust | crates/ultikey-setup/src/main.rs | Native Windows 11 Light Installer GUI (UltiKeySetup.exe)
 #![windows_subsystem = "windows"]
 
-mod installer;
-
-use installer::{INSTALL_DIR, InstallOptions, perform_install, perform_uninstall};
+use ultikey_setup::installer::{INSTALL_DIR, InstallOptions, perform_install, perform_uninstall};
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Mutex;
@@ -499,6 +497,10 @@ fn handle_command(cmd_id: usize) {
                 restart_explorer_on_upgrade: is_checked(chk_restart_explorer),
             };
             unsafe {
+                let _ = EnableWindow(chk_shortcuts, false);
+                let _ = EnableWindow(chk_autostart, false);
+                let _ = EnableWindow(chk_launch, false);
+                let _ = EnableWindow(chk_restart_explorer, false);
                 let _ = EnableWindow(btn_install, false);
                 let _ = EnableWindow(btn_uninstall, false);
                 let _ = EnableWindow(btn_close, false);
@@ -555,6 +557,10 @@ fn handle_command(cmd_id: usize) {
                 return;
             }
             unsafe {
+                let _ = EnableWindow(chk_shortcuts, false);
+                let _ = EnableWindow(chk_autostart, false);
+                let _ = EnableWindow(chk_launch, false);
+                let _ = EnableWindow(chk_restart_explorer, false);
                 let _ = EnableWindow(btn_install, false);
                 let _ = EnableWindow(btn_uninstall, false);
                 let _ = EnableWindow(btn_close, false);
@@ -607,6 +613,10 @@ fn drain_worker_messages() {
         cell.borrow().as_ref().map(|u| {
             (
                 u.hwnd,
+                u.chk_shortcuts,
+                u.chk_autostart,
+                u.chk_launch,
+                u.chk_restart_explorer,
                 u.progress,
                 u.lbl_status,
                 u.btn_install,
@@ -615,7 +625,19 @@ fn drain_worker_messages() {
             )
         })
     });
-    let Some((hwnd, progress, lbl_status, btn_install, btn_uninstall, btn_close)) = handles else {
+    let Some((
+        hwnd,
+        chk_shortcuts,
+        chk_autostart,
+        chk_launch,
+        chk_restart_explorer,
+        progress,
+        lbl_status,
+        btn_install,
+        btn_uninstall,
+        btn_close,
+    )) = handles
+    else {
         return;
     };
 
@@ -650,6 +672,10 @@ fn drain_worker_messages() {
                     }
                     Err(e) => {
                         unsafe {
+                            let _ = EnableWindow(chk_shortcuts, true);
+                            let _ = EnableWindow(chk_autostart, true);
+                            let _ = EnableWindow(chk_launch, true);
+                            let _ = EnableWindow(chk_restart_explorer, true);
                             let _ = EnableWindow(btn_install, true);
                             let _ = EnableWindow(btn_uninstall, true);
                             let _ = EnableWindow(btn_close, true);

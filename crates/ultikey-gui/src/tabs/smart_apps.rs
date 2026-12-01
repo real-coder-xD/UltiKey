@@ -120,24 +120,45 @@ impl UltiKeyApp {
                 }
 
                 if clear_all {
-                    let _ = clear_app_states(&self.app_states_path);
-                    self.refresh_learned_app_states();
-                    self.status_msg =
-                        "Đã xóa toàn bộ trạng thái Anh/Việt đã học theo App".to_string();
-                    self.status_ok = true;
+                    match clear_app_states(&self.app_states_path) {
+                        Ok(()) => {
+                            self.refresh_learned_app_states();
+                            self.status_msg =
+                                "Đã xóa toàn bộ trạng thái Anh/Việt đã học theo App".to_string();
+                            self.status_ok = true;
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Không xóa được app_states.json: {e}");
+                            self.status_ok = false;
+                        }
+                    }
                 } else if let Some(exe) = forget_exe {
-                    let _ = remove_app_state(&self.app_states_path, &exe);
-                    self.refresh_learned_app_states();
-                    self.status_msg = format!("Đã quên trạng thái đã học của {exe}");
-                    self.status_ok = true;
+                    match remove_app_state(&self.app_states_path, &exe) {
+                        Ok(()) => {
+                            self.refresh_learned_app_states();
+                            self.status_msg = format!("Đã quên trạng thái đã học của {exe}");
+                            self.status_ok = true;
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Không cập nhật được app_states.json: {e}");
+                            self.status_ok = false;
+                        }
+                    }
                 } else if let Some((exe, next_vi)) = toggle_exe {
-                    let _ = set_app_state(&self.app_states_path, &exe, next_vi);
-                    self.refresh_learned_app_states();
-                    self.status_msg = format!(
-                        "Đã đổi {exe} sang {}",
-                        if next_vi { "Việt (V)" } else { "Anh (E)" }
-                    );
-                    self.status_ok = true;
+                    match set_app_state(&self.app_states_path, &exe, next_vi) {
+                        Ok(()) => {
+                            self.refresh_learned_app_states();
+                            self.status_msg = format!(
+                                "Đã đổi {exe} sang {}",
+                                if next_vi { "Việt (V)" } else { "Anh (E)" }
+                            );
+                            self.status_ok = true;
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Không lưu được app_states.json: {e}");
+                            self.status_ok = false;
+                        }
+                    }
                 }
             },
         );

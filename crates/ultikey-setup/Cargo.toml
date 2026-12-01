@@ -3,6 +3,11 @@ name = "ultikey-setup"
 version = "0.2.0"
 edition = "2024"
 
+[[bin]]
+name = "ultikey-setup"
+path = "src/main.rs"
+test = false
+
 [dependencies]
 windows-core = "0.61"
 

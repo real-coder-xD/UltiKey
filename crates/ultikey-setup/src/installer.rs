@@ -614,21 +614,60 @@ fn launch_unelevated(exe_path: &Path) {
     }
 }
 
+fn current_shell_pid() -> u32 {
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.0.is_null() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(shell_hwnd, Some(&mut pid));
+        pid
+    }
+}
+
+fn is_fresh_explorer_pid(old_shell_pid: u32, shell_pid: u32, tray_pid: u32) -> bool {
+    shell_pid != 0
+        && tray_pid != 0
+        && (old_shell_pid == 0 || (shell_pid != old_shell_pid && tray_pid != old_shell_pid))
+}
+
+fn is_fresh_explorer_ready(old_shell_pid: u32) -> bool {
+    let shell_pid = current_shell_pid();
+    if shell_pid == 0 {
+        return false;
+    }
+    let tray_cls = to_wide_null("Shell_TrayWnd");
+    let tray_pid = unsafe {
+        let Ok(tray_hwnd) = FindWindowW(PCWSTR(tray_cls.as_ptr()), PCWSTR::null()) else {
+            return false;
+        };
+        if tray_hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(tray_hwnd, Some(&mut pid));
+        pid
+    };
+    is_fresh_explorer_pid(old_shell_pid, shell_pid, tray_pid)
+}
+
 /// Restart Windows Explorer cleanly under the standard unelevated desktop user token so
 /// `explorer.exe` immediately loads the upgraded `ultikey_tsf.dll` instead of keeping the old
 /// hot-swapped `.old.*.dll` mapped in RAM.
 fn restart_windows_explorer() {
+    let old_shell_pid = current_shell_pid();
     let saved_tok = duplicate_shell_primary_token();
     let _ = Command::new("taskkill.exe")
         .args(["/F", "/IM", "explorer.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
-    // Wait up to 2s for Winlogon's AutoRestartShell to bring Explorer back unelevated.
+    // Wait up to 3s for Winlogon's AutoRestartShell to bring a NEW Explorer PID + taskbar back unelevated.
     let mut shell_ready = false;
-    for _ in 0..20 {
+    for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        if !unsafe { GetShellWindow() }.0.is_null() {
+        if is_fresh_explorer_ready(old_shell_pid) {
             shell_ready = true;
             break;
         }
@@ -640,9 +679,9 @@ fn restart_windows_explorer() {
         if let Some(tok) = saved_tok {
             let _ = spawn_with_primary_token(tok, explorer_path);
         }
-        for _ in 0..25 {
+        for _ in 0..35 {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            if !unsafe { GetShellWindow() }.0.is_null() {
+            if is_fresh_explorer_ready(old_shell_pid) {
                 break;
             }
         }
@@ -839,4 +878,25 @@ pub fn perform_uninstall(mut on_progress: impl FnMut(u32, &str)) -> Result<Strin
 
     on_progress(100, "Đã gỡ cài đặt UltiKey.");
     Ok("Đã gỡ đăng ký UltiKey khỏi Windows. (File cấu hình giữ nguyên trong C:\\ProgramData\\UltiKey.)".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_fresh_explorer_pid;
+
+    #[test]
+    fn explorer_restart_wait_rejects_dying_pid_and_missing_taskbar() {
+        // Dying old Explorer still owns Progman or Shell_TrayWnd -> NOT ready
+        assert!(!is_fresh_explorer_pid(4200, 4200, 4200));
+        assert!(!is_fresh_explorer_pid(4200, 9100, 4200));
+        assert!(!is_fresh_explorer_pid(4200, 4200, 9100));
+        // New Progman exists, taskbar Shell_TrayWnd not created yet -> NOT ready
+        assert!(!is_fresh_explorer_pid(4200, 9100, 0));
+        assert!(!is_fresh_explorer_pid(4200, 0, 9100));
+        // Both shell & taskbar belong to the new Explorer PID -> READY
+        assert!(is_fresh_explorer_pid(4200, 9100, 9100));
+        // When Explorer was already dead before restart (old_shell_pid == 0), any valid non-zero pair is ready
+        assert!(is_fresh_explorer_pid(0, 9100, 9100));
+        assert!(!is_fresh_explorer_pid(0, 9100, 0));
+    }
 }

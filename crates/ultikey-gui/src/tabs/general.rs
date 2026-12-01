@@ -201,6 +201,7 @@ impl UltiKeyApp {
                             };
                             self.status_ok = true;
                         } else {
+                            self.autostart_on = !self.autostart_on;
                             log_line(
                                 LogLevel::Error,
                                 "ultikey-gui",
