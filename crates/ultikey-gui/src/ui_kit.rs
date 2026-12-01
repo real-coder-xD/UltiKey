@@ -65,21 +65,21 @@ pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
 
     visuals.widgets.noninteractive.bg_fill = p.bg_card;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.inactive.bg_fill = p.bg_input;
     visuals.widgets.inactive.weak_bg_fill = p.bg_input;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.hovered.bg_fill = p.bg_hover;
     visuals.widgets.hovered.weak_bg_fill = p.bg_hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.active.bg_fill = p.accent;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.corner_radius = CornerRadius::same(4);
 
     ctx.set_visuals(visuals);
 }
@@ -131,7 +131,7 @@ pub fn section_card(ui: &mut Ui, p: &Palette, title: Option<&str>, add_contents:
     egui::Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -179,7 +179,7 @@ pub fn segmented_control<T: PartialEq + Copy>(
     egui::Frame::new()
         .fill(p.bg_input)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(9))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -191,7 +191,7 @@ pub fn segmented_control<T: PartialEq + Copy>(
                     let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(text_col))
                         .fill(fill)
                         .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(6))
+                        .corner_radius(CornerRadius::same(3))
                         .min_size(vec2(48.0, 26.0));
                     if ui.add(btn).clicked() && !active {
                         *current = val;
@@ -340,10 +340,10 @@ pub fn icon_action_button(
             }
         };
 
-        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+        ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
         if stroke != Stroke::NONE {
             ui.painter()
-                .rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+                .rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
         }
 
         let mut text_x = rect.left() + 12.0;
@@ -388,7 +388,7 @@ pub fn keycap_badge(ui: &mut Ui, p: &Palette, text: &str) {
     egui::Frame::new()
         .fill(p.bg_input)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(
@@ -536,7 +536,7 @@ pub fn custom_white_titlebar(ui: &mut Ui, ctx: &egui::Context, p: &Palette, titl
 pub fn draw_brand_badge(ui: &mut Ui, _p: &Palette, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let cr = (size * 0.14).round() as u8;
+        let cr = (size * 0.09).round() as u8;
         // Outer dark graphite body (borderless)
         ui.painter().rect_filled(
             rect,
@@ -546,7 +546,7 @@ pub fn draw_brand_badge(ui: &mut Ui, _p: &Palette, size: f32) -> Response {
         // Inner recessed obsidian keycap face
         let inset = (size * 0.10).max(1.5);
         let inner = rect.shrink(inset);
-        let inner_cr = ((size - inset * 2.0) * 0.10).round() as u8;
+        let inner_cr = ((size - inset * 2.0) * 0.06).round() as u8;
         ui.painter().rect_filled(
             inner,
             CornerRadius::same(inner_cr),
@@ -661,7 +661,7 @@ pub fn nav_item(ui: &mut Ui, p: &Palette, icon: NavIcon, label: &str, active: bo
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
 
         if active {
             let bar = Rect::from_min_size(
@@ -706,10 +706,10 @@ pub fn app_preset_chip(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> R
             p.bg_input
         };
         let stroke_col = if active || resp.hovered() { p.accent } else { p.border };
-        ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
+        ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(14),
+            CornerRadius::same(4),
             Stroke::new(1.0_f32, stroke_col),
             StrokeKind::Inside,
         );

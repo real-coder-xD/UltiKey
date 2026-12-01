@@ -565,7 +565,7 @@ impl UltiKeyApp {
         egui::Frame::new()
             .fill(p.accent_soft)
             .stroke(Stroke::new(1.0_f32, p.accent.linear_multiply(0.45)))
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(5))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1210,7 +1210,7 @@ impl UltiKeyApp {
                                 )
                                 .fill(p.bg_input)
                                 .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(CornerRadius::same(6)),
+                                .corner_radius(CornerRadius::same(4)),
                             )
                             .on_hover_text("Bấm để nạp mẫu này vào ô sửa bên dưới (hoặc bấm nút xanh ở trên để lưu trọn bộ)")
                             .clicked()
@@ -1312,7 +1312,7 @@ impl UltiKeyApp {
                             )
                             .fill(p.bg_input)
                             .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(CornerRadius::same(6)),
+                            .corner_radius(CornerRadius::same(4)),
                         )
                         .on_hover_text(tip)
                         .clicked()
@@ -1335,7 +1335,7 @@ impl UltiKeyApp {
                 egui::Frame::new()
                     .fill(p.bg_input)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.label(
@@ -2108,7 +2108,7 @@ impl UltiKeyApp {
                     egui::Frame::new()
                         .fill(p.bg_input)
                         .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(8))
+                        .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -2502,7 +2502,7 @@ impl UltiKeyApp {
         egui::Frame::new()
             .fill(p.bg_input)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(5))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
