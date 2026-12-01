@@ -244,3 +244,25 @@ pub fn unregister_server() -> Result<()> {
     unregister_com_server();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsf_categories_match_windows_vietnamese_telex_without_ime_disabled_slot() {
+        assert!(CATEGORIES.contains(&GUID_TFCAT_TIP_KEYBOARD));
+        assert!(CATEGORIES.contains(&GUID_TFCAT_TIPCAP_SECUREMODE));
+        assert!(CATEGORIES.contains(&GUID_TFCAT_TIPCAP_COMLESS));
+        assert!(CATEGORIES.contains(&GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT));
+        assert!(CATEGORIES.contains(&GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT));
+
+        // Must NEVER re-register CJK mode categories that spawn the stray `(X) IME is disabled` icon next to VIE.
+        assert!(!CATEGORIES.contains(&GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT));
+        assert!(!CATEGORIES.contains(&GUID_TFCAT_TIPCAP_UIELEMENTENABLED));
+
+        // Legacy upgrade cleanup must explicitly unregister both removed categories.
+        assert!(LEGACY_CATEGORIES.contains(&GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT));
+        assert!(LEGACY_CATEGORIES.contains(&GUID_TFCAT_TIPCAP_UIELEMENTENABLED));
+    }
+}

@@ -595,7 +595,11 @@ impl TypingEngine {
             }
             '.' => {
                 let result = self.commit();
-                self.after_dot_no_space = !was_empty || self.code_passthrough;
+                // Always arm dot-extension passthrough on `.` (covers both `file.ext` and leading
+                // dotfiles / Explorer search wildcards like `.gitignore`, `.env`, `*.exe`, `*.tar`,
+                // `*.rar`, `*.iso`, `*.css`; prose `. Hôm nay` clears on space and `.Tôi` stays
+                // Vietnamese because passthrough only activates on an immediate lowercase letter).
+                self.after_dot_no_space = true;
                 self.after_colon_no_space = false;
                 self.after_digit_no_space = false;
                 result
@@ -1663,5 +1667,93 @@ mod tests {
         assert_eq!(type_word(&mut st, "dduocjw"), "được");
         assert_eq!(type_word(&mut st, "nawngs"), "nắng");
         assert_eq!(type_word(&mut st, "nhuw"), "như");
+    }
+
+    #[test]
+    fn explorer_address_bar_paths_filenames_and_search_wildcards() {
+        let mut eng = TypingEngine::new(EngineConfig {
+            method: InputMethod::SimpleTelex,
+            ..Default::default()
+        });
+
+        let type_sentence = |e: &mut TypingEngine, seq: &str| -> String {
+            e.reset_all();
+            let mut out = String::new();
+            for ch in seq.chars() {
+                let is_word = ch.is_ascii_alphabetic();
+                if is_word {
+                    e.push_char(ch);
+                } else {
+                    out.push_str(&e.commit_with_boundary(ch));
+                    out.push(ch);
+                }
+            }
+            out.push_str(&e.commit());
+            out
+        };
+
+        // 1. Windows Explorer Address Bar local, UNC, env-var & shell URI paths
+        for path in [
+            r"C:\Users\Admin\Documents\world",
+            r"C:\Program Files\UltiKey",
+            r"D:\UltiKey\crates\ultikey-tsf\src\text_service.rs",
+            r"\\192.168.1.10\share\backup_2026",
+            r"C:\Windows\System32\drivers",
+            r"%APPDATA%\UltiKey",
+            "shell:startup",
+            "shell:desktop",
+        ] {
+            assert_eq!(
+                type_sentence(&mut eng, path),
+                path,
+                "Explorer path was corrupted: {path}"
+            );
+        }
+
+        // 2. Explorer Search wildcards, dotfiles & filenames with extensions stay intact
+        for query in [
+            "*.docx",
+            "*.pdf",
+            "*.exe",
+            "*.tar",
+            "*.rar",
+            "*.iso",
+            "*.css",
+            ".gitignore",
+            ".env",
+            "report_2026.xlsx",
+            "anh_01.png",
+        ] {
+            assert_eq!(
+                type_sentence(&mut eng, query),
+                query,
+                "Explorer filename/search query was corrupted: {query}"
+            );
+        }
+
+        // 3. Prose after period with space or uppercase still stays Vietnamese
+        assert_eq!(
+            type_sentence(&mut eng, "Xin chaof. Hoom nay"),
+            "Xin chào. Hôm nay"
+        );
+        assert_eq!(
+            type_sentence(&mut eng, "Xin chaof.Tooi"),
+            "Xin chào.Tôi"
+        );
+
+        // 4. Vietnamese folder/file names with spaces, uppercase, digits, and parentheses
+        assert_eq!(
+            type_sentence(&mut eng, "Thuw mujc mowis (1)"),
+            "Thư mục mới (1)"
+        );
+        assert_eq!(
+            type_sentence(&mut eng, "Baos caos 2026"),
+            "Báo cáo 2026"
+        );
+        assert_eq!(
+            type_sentence(&mut eng, "Duwj Ans - Nhaps"),
+            "Dự Án - Nháp"
+        );
+        assert_eq!(type_sentence(&mut eng, "Zalo Alo"), "Zalo Alo");
     }
 }

@@ -35,7 +35,8 @@ use windows::Win32::UI::TextServices::{
     TF_MOD_SHIFT, TF_PRESERVEDKEY, TS_SD_READONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClassNameW, PostMessageW, SendMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
+    FindWindowW, GWL_STYLE, GetClassNameW, GetWindowLongW, PostMessageW, SendMessageW, WM_APP,
+    WM_KEYDOWN, WM_KEYUP,
 };
 use windows_core::{BOOL, ComObjectInterface, Interface, PCWSTR, Result, implement};
 
@@ -43,6 +44,7 @@ const TRAY_WINDOW_CLASS: &str = "UltiKeyModernTrayHiddenClass";
 const WM_TRAY_VE_STATE: u32 = WM_APP + 54;
 const EM_GETSEL: u32 = 0x00B0;
 const EM_REPLACESEL: u32 = 0x00C2;
+const ES_READONLY: u32 = 0x0800;
 
 fn is_win32_edit_hwnd(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
@@ -50,7 +52,12 @@ fn is_win32_edit_hwnd(hwnd: HWND) -> bool {
     }
     let mut cls = [0u16; 32];
     let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
-    len == 4 && String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Edit")
+    if !(len == 4 && String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Edit")) {
+        return false;
+    }
+    // Never treat read-only Win32 Edit controls (e.g. Explorer Properties Location box) as editable.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    (style & ES_READONLY) == 0
 }
 
 fn win32_edit_has_selection(hwnd: HWND) -> bool {
@@ -2032,5 +2039,145 @@ mod tests {
 
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn explorer_rename_f2_file_stem_readonly_and_non_edit_controls() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WS_OVERLAPPED,
+        };
+        const EM_SETSEL: u32 = 0x00B1;
+
+        let edit_cls: Vec<u16> = "Edit\0".encode_utf16().collect();
+        let file_name: Vec<u16> = "báo cáo.docx\0".encode_utf16().collect();
+        unsafe {
+            // 1. Explorer F2 on a file selects ONLY the stem ("báo cáo", UTF-16 0..7), leaving ".docx"
+            let edit_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(edit_cls.as_ptr()),
+                PCWSTR(file_name.as_ptr()),
+                WS_OVERLAPPED,
+                0,
+                0,
+                220,
+                24,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("Edit control must be created");
+            let _ = SendMessageW(edit_hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(7)));
+            assert!(win32_edit_has_selection(edit_hwnd));
+            assert!(clear_win32_edit_selection_for_hwnd(edit_hwnd));
+            let mut buf = [0u16; 64];
+            let n = GetWindowTextW(edit_hwnd, &mut buf) as usize;
+            assert_eq!(
+                String::from_utf16_lossy(&buf[..n]),
+                ".docx",
+                "clearing F2 file stem must preserve extension untouched"
+            );
+            let _ = DestroyWindow(edit_hwnd);
+
+            // 2. Read-only Edit (Explorer Properties -> Location box) must NEVER be modified
+            let ro_text: Vec<u16> = "C:\\Users\\Demo\0".encode_utf16().collect();
+            let ro_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(edit_cls.as_ptr()),
+                PCWSTR(ro_text.as_ptr()),
+                WINDOW_STYLE(WS_OVERLAPPED.0 | ES_READONLY),
+                0,
+                0,
+                220,
+                24,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("Read-only Edit must be created");
+            let _ = SendMessageW(ro_hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(13)));
+            assert!(!is_win32_edit_hwnd(ro_hwnd));
+            assert!(!win32_edit_has_selection(ro_hwnd));
+            assert!(!clear_win32_edit_selection_for_hwnd(ro_hwnd));
+            let n_ro = GetWindowTextW(ro_hwnd, &mut buf) as usize;
+            assert_eq!(String::from_utf16_lossy(&buf[..n_ro]), "C:\\Users\\Demo");
+            let _ = DestroyWindow(ro_hwnd);
+
+            // 3. Non-Edit Win32 control ("Static") must be ignored
+            let static_cls: Vec<u16> = "Static\0".encode_utf16().collect();
+            let st_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(static_cls.as_ptr()),
+                PCWSTR(ro_text.as_ptr()),
+                WS_OVERLAPPED,
+                0,
+                0,
+                100,
+                20,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("Static control must be created");
+            assert!(!is_win32_edit_hwnd(st_hwnd));
+            let _ = DestroyWindow(st_hwnd);
+        }
+    }
+
+    #[test]
+    fn explorer_rename_esc_f2_shift_and_kbdvntc_digits_behavior() {
+        let _guard = TEST_COM_LOCK.lock().unwrap();
+        const VK_F2_U16: u16 = 0x71;
+
+        let svc = UltiKeyTextService::new();
+        {
+            let mut st = svc.state.borrow_mut();
+            st.app_cfg = AppConfig::default();
+            st.engine.config = st.app_cfg.to_engine_config(None);
+        }
+        let svc_obj = windows_core::ComObject::new(svc);
+
+        // F2 (rename shortcut) is NEVER eaten, whether idle or composing
+        assert!(!svc_obj.should_eat_key(None, WPARAM(VK_F2_U16 as usize), LPARAM(0)));
+
+        // Digits & brackets (e.g. `2026-tài-liệu`, `[Nháp]`) are ALWAYS shielded from KBDVNTC
+        for vk in [0x30u16, 0x32, 0x39, VK_OEM_MINUS.0, VK_OEM_PLUS.0, VK_OEM_4.0, VK_OEM_6.0] {
+            assert!(
+                svc_obj.should_eat_key(None, WPARAM(vk as usize), LPARAM(0)),
+                "KBDVNTC key 0x{vk:X} must be eaten so Explorer never gets ăâêô instead of digits/symbols"
+            );
+        }
+
+        // Shift mid-word ("Dự Án") is a standalone modifier and must never prematurely commit
+        assert!(is_standalone_modifier_vk(VK_SHIFT.0));
+        assert!(is_standalone_modifier_vk(VK_LSHIFT.0));
+        assert!(is_standalone_modifier_vk(VK_RSHIFT.0));
+
+        // Esc on untransformed ASCII ("Alo") must NOT be eaten -> immediately cancels Explorer rename
+        {
+            let mut st = svc_obj.state.borrow_mut();
+            for ch in "Alo".chars() {
+                st.engine.push_char(ch);
+            }
+        }
+        assert!(svc_obj.is_composing());
+        assert!(!svc_obj.should_eat_key(None, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0)));
+        assert!(!svc_obj.should_eat_key(None, WPARAM(VK_F2_U16 as usize), LPARAM(0)));
+
+        // Esc on transformed Vietnamese ("mục") IS eaten once to restore raw ASCII ("mucj")
+        {
+            let mut st = svc_obj.state.borrow_mut();
+            st.engine.reset_all();
+            for ch in "mucj".chars() {
+                st.engine.push_char(ch);
+            }
+            assert_eq!(st.engine.current_text(), "mục");
+        }
+        assert!(svc_obj.should_eat_key(None, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0)));
+
+        drop(svc_obj);
     }
 }
