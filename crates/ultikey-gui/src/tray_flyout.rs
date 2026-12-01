@@ -569,12 +569,6 @@ struct Canvas<'a> {
 #[derive(Clone, Copy)]
 struct Rgb(u8, u8, u8);
 
-impl Rgb {
-    fn colorref(self) -> COLORREF {
-        COLORREF((self.0 as u32) | ((self.1 as u32) << 8) | ((self.2 as u32) << 16))
-    }
-}
-
 impl<'a> Canvas<'a> {
     fn clear_glass(&mut self, c: Rgb, alpha: u8) {
         let v = 0xFF00_0000 | ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32);
@@ -898,9 +892,17 @@ fn icon_power(c: &mut Canvas<'_>, cx: f32, cy: f32, col: Rgb) {
     c.arc(cx, cy + 0.5, 5.2, -0.82, 3.96, 1.5, col);
 }
 
+/// Render razor-sharp antialiased Windows Segoe UI text onto a black scratch DIB and composite
+/// each pixel onto `(pixels, alphas)` with exact Porter-Duff `src_over` premultiplied alpha
+/// (completely eliminates bright GDI alpha halos on translucent DWM glass).
 #[allow(clippy::too_many_arguments)]
-fn draw_text(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
+fn draw_text_glass(
+    mask_dc: windows::Win32::Graphics::Gdi::HDC,
+    mask_pixels: &mut [u32],
+    dst_pixels: &mut [u32],
+    dst_alphas: &mut [u8],
+    w: i32,
+    h: i32,
     scale: f32,
     r: RectF,
     text: &str,
@@ -909,6 +911,20 @@ fn draw_text(
     col: Rgb,
     flags: u32,
 ) {
+    let x0 = (r.x * scale).floor().max(0.0) as i32;
+    let y0 = (r.y * scale).floor().max(0.0) as i32;
+    let x1 = (r.right() * scale).ceil().min(w as f32) as i32;
+    let y1 = (r.bottom() * scale).ceil().min(h as f32) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    // Clear only the label's bounding rectangle in the scratch mask to pure black
+    for py in y0..y1 {
+        let row = (py * w) as usize;
+        mask_pixels[row + x0 as usize..row + x1 as usize].fill(0);
+    }
+
     unsafe {
         let face = to_wide_null("Segoe UI");
         let font = CreateFontW(
@@ -927,24 +943,57 @@ fn draw_text(
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             PCWSTR(face.as_ptr()),
         );
-        let old = SelectObject(hdc, HGDIOBJ(font.0));
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, col.colorref());
+        let old = SelectObject(mask_dc, HGDIOBJ(font.0));
+        SetBkMode(mask_dc, TRANSPARENT);
+        SetTextColor(mask_dc, COLORREF(0x00FF_FFFF));
         let mut rc = RECT {
-            left: (r.x * scale).round() as i32,
-            top: (r.y * scale).round() as i32,
-            right: (r.right() * scale).round() as i32,
-            bottom: (r.bottom() * scale).round() as i32,
+            left: x0,
+            top: y0,
+            right: x1,
+            bottom: y1,
         };
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         DrawTextW(
-            hdc,
+            mask_dc,
             &mut wide,
             &mut rc,
             windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags | DT_NOPREFIX.0),
         );
-        SelectObject(hdc, old);
+        SelectObject(mask_dc, old);
         let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+
+    // Exact Porter-Duff src_over in premultiplied space (dst_pixels currently holds straight RGB + dst_alphas)
+    let sr = col.0 as f32;
+    let sg = col.1 as f32;
+    let sb = col.2 as f32;
+    for py in y0..y1 {
+        let row = (py * w) as usize;
+        for px in x0..x1 {
+            let idx = row + px as usize;
+            let cov_u8 = (mask_pixels[idx] >> 8) & 0xFF;
+            if cov_u8 == 0 {
+                continue;
+            }
+            let cov = cov_u8 as f32 / 255.0;
+            let inv = 1.0 - cov;
+
+            let da = dst_alphas[idx] as f32 / 255.0;
+            let dp = dst_pixels[idx];
+            let dr = ((dp >> 16) & 0xFF) as f32;
+            let dg = ((dp >> 8) & 0xFF) as f32;
+            let db = (dp & 0xFF) as f32;
+
+            let out_a = (cov + da * inv).clamp(0.0, 1.0);
+            if out_a <= 1e-4 {
+                continue;
+            }
+            let out_r = ((sr * cov + dr * da * inv) / out_a).round().clamp(0.0, 255.0) as u32;
+            let out_g = ((sg * cov + dg * da * inv) / out_a).round().clamp(0.0, 255.0) as u32;
+            let out_b = ((sb * cov + db * da * inv) / out_a).round().clamp(0.0, 255.0) as u32;
+            dst_pixels[idx] = 0xFF00_0000 | (out_r << 16) | (out_g << 8) | out_b;
+            dst_alphas[idx] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
     }
 }
 
@@ -964,21 +1013,21 @@ fn paint_flyout(hwnd: HWND) {
     let h = (LOGICAL_H * scale).round() as i32;
     let layout = Layout::compute();
 
-    // Monochrome white / gray / charcoal palette matching UltiKey Control Panel
-    let bg_card = Rgb(246, 246, 248);
+    // Frosted monochrome palette matched 1-to-1 with UltiKey Control Panel
+    let bg_card = Rgb(244, 246, 250);
     let surface_white = Rgb(255, 255, 255);
-    let surface_hover = Rgb(236, 236, 240);
-    let border_col = Rgb(226, 226, 232);
-    let divider_col = Rgb(232, 232, 236);
-    let active_dark = Rgb(40, 42, 46);
-    let active_dark_hover = Rgb(28, 30, 34);
-    let text_primary = Rgb(24, 24, 27);
-    let text_secondary = Rgb(82, 82, 91);
-    let text_muted = Rgb(113, 113, 122);
+    let surface_hover = Rgb(232, 235, 241);
+    let border_col = Rgb(192, 198, 210);
+    let divider_col = Rgb(196, 202, 214);
+    let active_dark = Rgb(44, 48, 56);
+    let active_dark_hover = Rgb(30, 33, 39);
+    let text_primary = Rgb(20, 22, 27);
+    let text_secondary = Rgb(58, 62, 72);
+    let text_muted = Rgb(86, 92, 104);
     let ok_green = Rgb(22, 163, 74);
-    let danger_red = Rgb(220, 38, 38);
-    let danger_bg = Rgb(238, 238, 242);
-    let danger_bg_hover = Rgb(254, 226, 226);
+    let danger_red = Rgb(214, 34, 40);
+    let danger_bg = Rgb(246, 228, 230);
+    let danger_bg_hover = Rgb(252, 214, 218);
 
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -1015,7 +1064,6 @@ fn paint_flyout(hwnd: HWND) {
         let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
 
         let mut alpha_buf = vec![198u8; (w * h) as usize];
-        let mut pre_text_pixels: Vec<u32> = Vec::new();
         if !bits.is_null() {
             let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
             let mut cv = Canvas {
@@ -1034,7 +1082,7 @@ fn paint_flyout(hwnd: HWND) {
                 0.0,
                 None,
                 198,
-                Some((Rgb(186, 192, 204), 1.0)),
+                Some((Rgb(158, 164, 176), 1.0)),
             );
 
             // 1. Header: Monochrome borderless U badge + "UltiKey" + "v0.2" + (i)
@@ -1219,237 +1267,235 @@ fn paint_flyout(hwnd: HWND) {
                 None,
             );
             icon_power(&mut cv, layout.dock_exit.cx(), layout.dock_exit.y + 15.0, danger_red);
-
-            pre_text_pixels = cv.pixels.to_vec();
         }
 
-        // Now paint all razor-sharp ClearType text on top of the AA DIB
-        let center_f = (DT_CENTER | DT_VCENTER | DT_SINGLELINE).0;
-        let left_f = (DT_LEFT | DT_VCENTER | DT_SINGLELINE).0;
-        let right_f = (DT_RIGHT | DT_VCENTER | DT_SINGLELINE).0;
-
-        // Header text
-        draw_text(mem_dc, scale, RectF::new(14.0, 12.0, 24.0, 25.0), "U", 14.0, FW_BOLD.0 as i32, surface_white, center_f);
-        draw_text(mem_dc, scale, RectF::new(46.0, 12.0, 140.0, 26.0), "UltiKey", 16.0, FW_BOLD.0 as i32, text_primary, left_f);
-        draw_text(mem_dc, scale, RectF::new(200.0, 14.0, 62.0, 22.0), "v0.2", 12.0, FW_NORMAL.0 as i32, text_muted, right_f);
-        draw_text(mem_dc, scale, layout.info_btn, "i", 12.0, FW_SEMIBOLD.0 as i32, text_muted, center_f);
-
-        // Status strip text
-        let strip = RectF::new(14.0, 48.0, LOGICAL_W - 28.0, 28.0);
-        if let Some((msg, ok)) = &toast {
-            draw_text(
-                mem_dc,
-                scale,
-                RectF::new(36.0, strip.y, strip.w - 26.0, strip.h),
-                msg,
-                12.0,
-                FW_SEMIBOLD.0 as i32,
-                if *ok { text_primary } else { danger_red },
-                left_f,
-            );
+        // Composite all razor-sharp Segoe UI text through a grayscale coverage mask with exact
+        // Porter-Duff src_over alpha (zero bright halos on frosted glass), then premultiply for DWM.
+        let mask_dc = CreateCompatibleDC(Some(hdc));
+        let mut mask_bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mask_dib = if !mask_dc.0.is_null() {
+            CreateDIBSection(Some(mask_dc), &bmi, DIB_RGB_COLORS, &mut mask_bits, None, 0).ok()
         } else {
-            let status_txt = if cfg.enabled {
-                "Windows TSF · Sẵn sàng"
-            } else {
-                "Windows TSF · Đang tạm tắt"
+            None
+        };
+        if !bits.is_null()
+            && let Some(mdib) = mask_dib
+            && !mask_bits.is_null()
+        {
+            let old_mask = SelectObject(mask_dc, HGDIOBJ(mdib.0));
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+            let mask_px = std::slice::from_raw_parts_mut(mask_bits as *mut u32, (w * h) as usize);
+
+            let mut draw_text = |r: RectF, text: &str, size_px: f32, weight: i32, col: Rgb, flags: u32| {
+                draw_text_glass(
+                    mask_dc,
+                    mask_px,
+                    pixels,
+                    &mut alpha_buf,
+                    w,
+                    h,
+                    scale,
+                    r,
+                    text,
+                    size_px,
+                    weight,
+                    col,
+                    flags,
+                );
             };
+
+            let center_f = (DT_CENTER | DT_VCENTER | DT_SINGLELINE).0;
+            let left_f = (DT_LEFT | DT_VCENTER | DT_SINGLELINE).0;
+            let right_f = (DT_RIGHT | DT_VCENTER | DT_SINGLELINE).0;
+
+            // Header text
+            draw_text(RectF::new(14.0, 12.0, 24.0, 25.0), "U", 14.0, FW_BOLD.0 as i32, surface_white, center_f);
+            draw_text(RectF::new(46.0, 12.0, 140.0, 26.0), "UltiKey", 16.0, FW_BOLD.0 as i32, text_primary, left_f);
+            draw_text(RectF::new(200.0, 14.0, 62.0, 22.0), "v0.2", 12.0, FW_NORMAL.0 as i32, text_muted, right_f);
+            draw_text(layout.info_btn, "i", 12.0, FW_SEMIBOLD.0 as i32, text_muted, center_f);
+
+            // Status strip text
+            let strip = RectF::new(14.0, 48.0, LOGICAL_W - 28.0, 28.0);
+            if let Some((msg, ok)) = &toast {
+                draw_text(
+                    RectF::new(36.0, strip.y, strip.w - 26.0, strip.h),
+                    msg,
+                    12.0,
+                    FW_SEMIBOLD.0 as i32,
+                    if *ok { text_primary } else { danger_red },
+                    left_f,
+                );
+            } else {
+                let status_txt = if cfg.enabled {
+                    "Windows TSF · Sẵn sàng"
+                } else {
+                    "Windows TSF · Đang tạm tắt"
+                };
+                draw_text(
+                    RectF::new(36.0, strip.y, 156.0, strip.h),
+                    status_txt,
+                    12.0,
+                    FW_SEMIBOLD.0 as i32,
+                    if cfg.enabled { text_primary } else { danger_red },
+                    left_f,
+                );
+                draw_text(
+                    RectF::new(strip.right() - 88.0, strip.y + 4.0, 82.0, 20.0),
+                    "Win + Space",
+                    11.0,
+                    FW_SEMIBOLD.0 as i32,
+                    text_secondary,
+                    center_f,
+                );
+            }
+
+            // KIỂU GÕ section
+            draw_text(RectF::new(14.0, 88.0, 120.0, 16.0), "KIỂU GÕ", 11.0, FW_BOLD.0 as i32, text_muted, left_f);
+            let method_hint = match cfg.method {
+                InputMethod::Telex => "Gõ kiểu Telex",
+                InputMethod::SimpleTelex => "Simple Telex",
+                InputMethod::Vni => "Gõ kiểu VNI",
+            };
+            draw_text(RectF::new(140.0, 88.0, LOGICAL_W - 154.0, 16.0), method_hint, 11.5, FW_NORMAL.0 as i32, text_muted, right_f);
             draw_text(
-                mem_dc,
-                scale,
-                RectF::new(36.0, strip.y, 156.0, strip.h),
-                status_txt,
-                12.0,
+                layout.method_telex,
+                "Telex",
+                12.5,
                 FW_SEMIBOLD.0 as i32,
-                if cfg.enabled { text_primary } else { danger_red },
-                left_f,
+                if cfg.method == InputMethod::Telex { surface_white } else { text_primary },
+                center_f,
             );
             draw_text(
-                mem_dc,
-                scale,
-                RectF::new(strip.right() - 88.0, strip.y + 4.0, 82.0, 20.0),
-                "Win + Space",
-                11.0,
+                layout.method_simple_telex,
+                "Simple Telex",
+                12.0,
                 FW_SEMIBOLD.0 as i32,
+                if cfg.method == InputMethod::SimpleTelex { surface_white } else { text_primary },
+                center_f,
+            );
+            draw_text(
+                layout.method_vni,
+                "VNI",
+                12.5,
+                FW_SEMIBOLD.0 as i32,
+                if cfg.method == InputMethod::Vni { surface_white } else { text_primary },
+                center_f,
+            );
+
+            // QUY TẮC BỎ DẤU section
+            draw_text(RectF::new(14.0, 142.0, 140.0, 16.0), "QUY TẮC BỎ DẤU", 11.0, FW_BOLD.0 as i32, text_muted, left_f);
+            let tone_hint = match cfg.tone_style {
+                ToneStyle::Modern => "hoà, thuý",
+                ToneStyle::Classic => "hòa, thúy",
+            };
+            draw_text(RectF::new(160.0, 142.0, LOGICAL_W - 174.0, 16.0), tone_hint, 11.5, FW_NORMAL.0 as i32, text_muted, right_f);
+            draw_text(
+                layout.tone_modern,
+                "Kiểu mới",
+                12.5,
+                FW_SEMIBOLD.0 as i32,
+                if cfg.tone_style == ToneStyle::Modern { surface_white } else { text_primary },
+                center_f,
+            );
+            draw_text(
+                layout.tone_classic,
+                "Kiểu cũ",
+                12.5,
+                FW_SEMIBOLD.0 as i32,
+                if cfg.tone_style == ToneStyle::Classic { surface_white } else { text_primary },
+                center_f,
+            );
+
+            // 3 Feature tile labels
+            draw_text(
+                RectF::new(layout.tile_english.x, layout.tile_english.y + 37.0, layout.tile_english.w, 20.0),
+                "Tiếng Anh",
+                11.5,
+                FW_SEMIBOLD.0 as i32,
+                if cfg.auto_restore_english { surface_white } else { text_primary },
+                center_f,
+            );
+            draw_text(
+                RectF::new(layout.tile_quick_telex.x, layout.tile_quick_telex.y + 37.0, layout.tile_quick_telex.w, 20.0),
+                "Quick Telex",
+                11.5,
+                FW_SEMIBOLD.0 as i32,
+                if cfg.quick_telex { surface_white } else { text_primary },
+                center_f,
+            );
+            draw_text(
+                RectF::new(layout.tile_smart_apps.x, layout.tile_smart_apps.y + 37.0, layout.tile_smart_apps.w, 20.0),
+                "Theo app",
+                11.5,
+                FW_SEMIBOLD.0 as i32,
+                if cfg.smart_app_switch { surface_white } else { text_primary },
+                center_f,
+            );
+
+            // Action list labels
+            let act_labels = [
+                (layout.act_tcvn3, "Chuyển mã TCVN3 -> Unicode"),
+                (layout.act_vni_conv, "Chuyển mã VNI -> Unicode"),
+                (layout.act_macros, "Bảng gõ tắt (Macro)..."),
+                (layout.act_logs, "Nhật ký & Gỡ lỗi..."),
+            ];
+            for (r, txt) in act_labels {
+                draw_text(
+                    RectF::new(46.0, r.y, r.w - 42.0, r.h),
+                    txt,
+                    12.5,
+                    FW_NORMAL.0 as i32,
+                    text_primary,
+                    left_f,
+                );
+            }
+
+            // Bottom dock labels
+            draw_text(
+                RectF::new(layout.dock_settings.x, layout.dock_settings.y + 25.0, layout.dock_settings.w, 16.0),
+                "Cài đặt",
+                11.5,
+                FW_NORMAL.0 as i32,
                 text_secondary,
                 center_f,
             );
-        }
-
-        // KIỂU GÕ section
-        draw_text(mem_dc, scale, RectF::new(14.0, 88.0, 120.0, 16.0), "KIỂU GÕ", 11.0, FW_BOLD.0 as i32, text_muted, left_f);
-        let method_hint = match cfg.method {
-            InputMethod::Telex => "Gõ kiểu Telex",
-            InputMethod::SimpleTelex => "Simple Telex",
-            InputMethod::Vni => "Gõ kiểu VNI",
-        };
-        draw_text(mem_dc, scale, RectF::new(140.0, 88.0, LOGICAL_W - 154.0, 16.0), method_hint, 11.5, FW_NORMAL.0 as i32, text_muted, right_f);
-        draw_text(
-            mem_dc,
-            scale,
-            layout.method_telex,
-            "Telex",
-            12.5,
-            FW_SEMIBOLD.0 as i32,
-            if cfg.method == InputMethod::Telex { surface_white } else { text_primary },
-            center_f,
-        );
-        draw_text(
-            mem_dc,
-            scale,
-            layout.method_simple_telex,
-            "Simple Telex",
-            12.0,
-            FW_SEMIBOLD.0 as i32,
-            if cfg.method == InputMethod::SimpleTelex { surface_white } else { text_primary },
-            center_f,
-        );
-        draw_text(
-            mem_dc,
-            scale,
-            layout.method_vni,
-            "VNI",
-            12.5,
-            FW_SEMIBOLD.0 as i32,
-            if cfg.method == InputMethod::Vni { surface_white } else { text_primary },
-            center_f,
-        );
-
-        // QUY TẮC BỎ DẤU section
-        draw_text(mem_dc, scale, RectF::new(14.0, 142.0, 140.0, 16.0), "QUY TẮC BỎ DẤU", 11.0, FW_BOLD.0 as i32, text_muted, left_f);
-        let tone_hint = match cfg.tone_style {
-            ToneStyle::Modern => "hoà, thuý",
-            ToneStyle::Classic => "hòa, thúy",
-        };
-        draw_text(mem_dc, scale, RectF::new(160.0, 142.0, LOGICAL_W - 174.0, 16.0), tone_hint, 11.5, FW_NORMAL.0 as i32, text_muted, right_f);
-        draw_text(
-            mem_dc,
-            scale,
-            layout.tone_modern,
-            "Kiểu mới",
-            12.5,
-            FW_SEMIBOLD.0 as i32,
-            if cfg.tone_style == ToneStyle::Modern { surface_white } else { text_primary },
-            center_f,
-        );
-        draw_text(
-            mem_dc,
-            scale,
-            layout.tone_classic,
-            "Kiểu cũ",
-            12.5,
-            FW_SEMIBOLD.0 as i32,
-            if cfg.tone_style == ToneStyle::Classic { surface_white } else { text_primary },
-            center_f,
-        );
-
-        // 3 Feature tile labels
-        draw_text(
-            mem_dc,
-            scale,
-            RectF::new(layout.tile_english.x, layout.tile_english.y + 37.0, layout.tile_english.w, 20.0),
-            "Tiếng Anh",
-            11.5,
-            FW_SEMIBOLD.0 as i32,
-            if cfg.auto_restore_english { surface_white } else { text_primary },
-            center_f,
-        );
-        draw_text(
-            mem_dc,
-            scale,
-            RectF::new(layout.tile_quick_telex.x, layout.tile_quick_telex.y + 37.0, layout.tile_quick_telex.w, 20.0),
-            "Quick Telex",
-            11.5,
-            FW_SEMIBOLD.0 as i32,
-            if cfg.quick_telex { surface_white } else { text_primary },
-            center_f,
-        );
-        draw_text(
-            mem_dc,
-            scale,
-            RectF::new(layout.tile_smart_apps.x, layout.tile_smart_apps.y + 37.0, layout.tile_smart_apps.w, 20.0),
-            "Theo app",
-            11.5,
-            FW_SEMIBOLD.0 as i32,
-            if cfg.smart_app_switch { surface_white } else { text_primary },
-            center_f,
-        );
-
-        // Action list labels
-        let act_labels = [
-            (layout.act_tcvn3, "Chuyển mã TCVN3 -> Unicode"),
-            (layout.act_vni_conv, "Chuyển mã VNI -> Unicode"),
-            (layout.act_macros, "Bảng gõ tắt (Macro)..."),
-            (layout.act_logs, "Nhật ký & Gỡ lỗi..."),
-        ];
-        for (r, txt) in act_labels {
             draw_text(
-                mem_dc,
-                scale,
-                RectF::new(46.0, r.y, r.w - 42.0, r.h),
-                txt,
-                12.5,
+                RectF::new(layout.dock_doctor.x, layout.dock_doctor.y + 25.0, layout.dock_doctor.w, 16.0),
+                "TSF Doctor",
+                11.5,
                 FW_NORMAL.0 as i32,
-                text_primary,
-                left_f,
+                text_secondary,
+                center_f,
             );
+            draw_text(
+                RectF::new(layout.dock_exit.x, layout.dock_exit.y + 25.0, layout.dock_exit.w, 16.0),
+                "Thoát",
+                11.5,
+                FW_SEMIBOLD.0 as i32,
+                danger_red,
+                center_f,
+            );
+
+            SelectObject(mask_dc, old_mask);
+            let _ = DeleteObject(HGDIOBJ(mdib.0));
+        }
+        if !mask_dc.0.is_null() {
+            let _ = DeleteDC(mask_dc);
         }
 
-        // Bottom dock labels
-        draw_text(
-            mem_dc,
-            scale,
-            RectF::new(layout.dock_settings.x, layout.dock_settings.y + 25.0, layout.dock_settings.w, 16.0),
-            "Cài đặt",
-            11.5,
-            FW_NORMAL.0 as i32,
-            text_secondary,
-            center_f,
-        );
-        draw_text(
-            mem_dc,
-            scale,
-            RectF::new(layout.dock_doctor.x, layout.dock_doctor.y + 25.0, layout.dock_doctor.w, 16.0),
-            "TSF Doctor",
-            11.5,
-            FW_NORMAL.0 as i32,
-            text_secondary,
-            center_f,
-        );
-        draw_text(
-            mem_dc,
-            scale,
-            RectF::new(layout.dock_exit.x, layout.dock_exit.y + 25.0, layout.dock_exit.w, 16.0),
-            "Thoát",
-            11.5,
-            FW_SEMIBOLD.0 as i32,
-            danger_red,
-            center_f,
-        );
-
-        // Restore opaque alpha on GDI-drawn text pixels and premultiply RGB by alpha
-        // so Windows DWM composites true frosted glass blur behind the flyout cleanly.
-        if !bits.is_null() && pre_text_pixels.len() == (w * h) as usize {
+        // Premultiply RGB by alpha for Windows DWM 32-bit glass composition
+        if !bits.is_null() {
             let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-            for i in 0..pixels.len() {
-                let p = pixels[i];
-                let r = ((p >> 16) & 0xFF) as u32;
-                let g = ((p >> 8) & 0xFF) as u32;
-                let b = (p & 0xFF) as u32;
-                let mut a = alpha_buf[i] as u32;
-                let prev = pre_text_pixels[i];
-                if (p & 0x00FF_FFFF) != (prev & 0x00FF_FFFF) {
-                    let pr = ((prev >> 16) & 0xFF) as i32;
-                    let pg = ((prev >> 8) & 0xFF) as i32;
-                    let pb = (prev & 0xFF) as i32;
-                    let diff = ((r as i32 - pr).abs()
-                        + (g as i32 - pg).abs()
-                        + (b as i32 - pb).abs()) as u32;
-                    a = (a + diff / 2).min(255);
-                }
+            for (px, &a_u8) in pixels.iter_mut().zip(alpha_buf.iter()) {
+                let p = *px;
+                let a = a_u8 as u32;
+                let r = (p >> 16) & 0xFF;
+                let g = (p >> 8) & 0xFF;
+                let b = p & 0xFF;
                 let pr = (r * a + 127) / 255;
                 let pg = (g * a + 127) / 255;
                 let pb = (b * a + 127) / 255;
-                pixels[i] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
             }
         }
 
