@@ -12,7 +12,7 @@ use ultikey_core::app_memory::{default_app_states_path, get_app_state, set_app_s
 use ultikey_core::config::{AppConfig, AppToggleHotkey, MacroContext};
 use ultikey_core::logger::{LogLevel, extract_panic_message, log_line};
 use ultikey_core::{InputMethod, TypingEngine};
-use windows::Win32::Foundation::{HGLOBAL, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -35,12 +35,66 @@ use windows::Win32::UI::TextServices::{
     TF_MOD_SHIFT, TF_PRESERVEDKEY, TS_SD_READONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
+    FindWindowW, GetClassNameW, PostMessageW, SendMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
 };
 use windows_core::{BOOL, ComObjectInterface, Interface, PCWSTR, Result, implement};
 
 const TRAY_WINDOW_CLASS: &str = "UltiKeyModernTrayHiddenClass";
 const WM_TRAY_VE_STATE: u32 = WM_APP + 54;
+const EM_GETSEL: u32 = 0x00B0;
+const EM_REPLACESEL: u32 = 0x00C2;
+
+fn is_win32_edit_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut cls = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    len == 4 && String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Edit")
+}
+
+fn win32_edit_has_selection(hwnd: HWND) -> bool {
+    if !is_win32_edit_hwnd(hwnd) {
+        return false;
+    }
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+    }
+    start != end
+}
+
+/// Clear any active blue highlight selection in a classic Win32 `Edit` control (e.g. File
+/// Explorer F2 rename, New Folder, Save As dialog) BEFORE CUAS starts an IME composition.
+/// Under CUAS (`msctf.dll`), `ITextStoreACP` does not expose pre-existing `Edit` text, so
+/// starting a composition over a highlighted word can otherwise keep the old text selected next
+/// to the new composition (`Zalo [Alo]Alo`).
+fn clear_win32_edit_selection_for_hwnd(hwnd: HWND) -> bool {
+    if !win32_edit_has_selection(hwnd) {
+        return false;
+    }
+    const EMPTY_WIDE: [u16; 1] = [0];
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_REPLACESEL,
+            Some(WPARAM(1)), // canUndo = TRUE
+            Some(LPARAM(EMPTY_WIDE.as_ptr() as isize)),
+        );
+    }
+    true
+}
+
+fn clear_focused_win32_edit_selection() -> bool {
+    let focus = unsafe { GetFocus() };
+    clear_win32_edit_selection_for_hwnd(focus)
+}
 
 fn hotkey_to_preserved_key(hk: AppToggleHotkey) -> Option<TF_PRESERVEDKEY> {
     match hk {
@@ -1018,6 +1072,7 @@ impl UltiKeyTextService_Impl {
             if is_kbdvntc_remapped_vk(vk)
                 && let Some(ch) = vk_to_us_qwerty(vk)
             {
+                clear_focused_win32_edit_selection();
                 return self
                     .run_edit(
                         context,
@@ -1117,11 +1172,12 @@ impl UltiKeyTextService_Impl {
 
         // 3. Printable US-QWERTY key (word/macro char OR guarded number-row/bracket key)
         if let Some(ch) = vk_to_us_qwerty(vk) {
+            let focused_edit_has_sel = win32_edit_has_selection(unsafe { GetFocus() });
             // Native TSF committed-word re-editing ("sửa dấu từ đã gõ") for both Telex & VNI:
             // when starting fresh right after an existing Vietnamese word (e.g. cursor moved
             // or Backspace deleted space after `hoa` / `duoc` / `mà`), re-hydrate it if `ch`
             // genuinely transforms the word (`hoa`+`f` -> `hoà`, VNI `hoa`+`1` -> `hoá`).
-            if !self.is_composing() && self.can_rehydrate_key(ch) {
+            if !self.is_composing() && !focused_edit_has_sel && self.can_rehydrate_key(ch) {
                 let prev_slot = Rc::new(RefCell::new(None));
                 let _ = self.run_edit(
                     context,
@@ -1157,6 +1213,7 @@ impl UltiKeyTextService_Impl {
             }
 
             if self.is_word_key(ch) {
+                let was_composing = self.is_composing();
                 let rendered = {
                     let mut st = self.state.borrow_mut();
                     if !st.macro_buf.is_empty()
@@ -1170,6 +1227,9 @@ impl UltiKeyTextService_Impl {
                         st.engine.push_char(ch).text
                     }
                 };
+                if !was_composing {
+                    clear_focused_win32_edit_selection();
+                }
                 if self
                     .run_edit(
                         context,
@@ -1195,6 +1255,7 @@ impl UltiKeyTextService_Impl {
                     self.commit_text_cleanly(context, format!("{committed}{ch}"), steps);
                     return true;
                 } else {
+                    clear_focused_win32_edit_selection();
                     self.state.borrow_mut().engine.commit_with_boundary(ch);
                     return self
                         .run_edit(
@@ -1920,5 +1981,56 @@ mod tests {
         }
 
         drop(svc_obj);
+    }
+
+    #[test]
+    fn clear_win32_edit_selection_removes_partial_and_full_highlight() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowTextW, WINDOW_EX_STYLE, WS_OVERLAPPED,
+        };
+        const EM_SETSEL: u32 = 0x00B1;
+
+        let cls: Vec<u16> = "Edit\0".encode_utf16().collect();
+        let initial: Vec<u16> = "Zalo Alo\0".encode_utf16().collect();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(initial.as_ptr()),
+                WS_OVERLAPPED,
+                0,
+                0,
+                200,
+                24,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("Edit test control must be created");
+
+            assert!(is_win32_edit_hwnd(hwnd));
+            assert!(!win32_edit_has_selection(hwnd));
+            assert!(!clear_win32_edit_selection_for_hwnd(hwnd));
+
+            // 1. Highlight trailing word "Alo" (5..8) -> must clear cleanly to "Zalo "
+            let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(5)), Some(LPARAM(8)));
+            assert!(win32_edit_has_selection(hwnd));
+            assert!(clear_win32_edit_selection_for_hwnd(hwnd));
+            assert!(!win32_edit_has_selection(hwnd));
+            let mut buf = [0u16; 32];
+            let n = GetWindowTextW(hwnd, &mut buf) as usize;
+            assert_eq!(String::from_utf16_lossy(&buf[..n]), "Zalo ");
+
+            // 2. Highlight entire remaining name (F2 rename / Ctrl+A: 0..5) -> clears to ""
+            let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(5)));
+            assert!(win32_edit_has_selection(hwnd));
+            assert!(clear_win32_edit_selection_for_hwnd(hwnd));
+            assert!(!win32_edit_has_selection(hwnd));
+            let n2 = GetWindowTextW(hwnd, &mut buf) as usize;
+            assert_eq!(String::from_utf16_lossy(&buf[..n2]), "");
+
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

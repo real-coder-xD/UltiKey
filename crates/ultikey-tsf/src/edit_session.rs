@@ -78,13 +78,50 @@ impl ITfEditSession_Impl for UltiKeyEditSession_Impl {
 }
 
 impl UltiKeyEditSession_Impl {
+    fn clear_non_empty_selection(&self, ec: u32) {
+        let mut sels = [TF_SELECTION {
+            range: std::mem::ManuallyDrop::new(None),
+            style: TF_SELECTIONSTYLE {
+                ase: TF_AE_NONE,
+                fInterimChar: BOOL(0),
+            },
+        }];
+        let mut fetched = 0u32;
+        let res = unsafe {
+            self.context
+                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sels, &mut fetched)
+        };
+        let range_opt = unsafe { std::mem::ManuallyDrop::take(&mut sels[0].range) };
+        if res.is_err() || fetched == 0 {
+            return;
+        }
+        let Some(sel_range) = range_opt else {
+            return;
+        };
+        let is_empty = unsafe { sel_range.IsEmpty(ec).unwrap_or(BOOL(1)).as_bool() };
+        if !is_empty {
+            unsafe {
+                let _ = sel_range.SetText(ec, 0, &[]);
+            }
+            let _ = self.set_caret_at_range_end(ec, &sel_range);
+        }
+    }
+
     fn ensure_composition(&self, ec: u32) -> Result<ITfComposition> {
         if let Some(comp) = self.slot.borrow().composition.clone() {
             return Ok(comp);
         }
 
+        // Delete any active selection (e.g. F2 rename, Ctrl+A, mouse highlight) before opening
+        // a composition so hosts never keep the old selected text alongside the newly typed word.
+        self.clear_non_empty_selection(ec);
+
         let insert_at_sel: ITfInsertAtSelection = self.context.cast()?;
-        let range = unsafe { insert_at_sel.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])? };
+        let range = unsafe {
+            insert_at_sel
+                .InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &[])
+                .or_else(|_| insert_at_sel.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]))?
+        };
         let ctx_comp: ITfContextComposition = self.context.cast()?;
         let comp = unsafe { ctx_comp.StartComposition(ec, &range, &self.sink)? };
 
