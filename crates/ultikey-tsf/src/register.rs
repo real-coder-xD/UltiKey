@@ -29,15 +29,23 @@ const GUID_TFCAT_TIPCAP_IMMERSIVEENABLED: GUID =
 const GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT: GUID =
     GUID::from_u128(0x13A016DF_560B_46CD_947A_4C3AF1E0E35D);
 
+/// Match Microsoft's built-in Vietnamese Telex TIP categories: intentionally omit
+/// `GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT` and `GUID_TFCAT_TIPCAP_UIELEMENTENABLED` so
+/// Windows Input Indicator does NOT reserve an extra CJK IME-mode slot (`(X) IME is disabled`)
+/// next to `VIE` on the taskbar.
 const CATEGORIES: &[GUID] = &[
     GUID_TFCAT_TIP_KEYBOARD,
     GUID_TFCAT_TIPCAP_SECUREMODE,
-    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
-    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
     GUID_TFCAT_TIPCAP_COMLESS,
     GUID_TFCAT_TIPCAP_IMMERSIVEENABLED,
     GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
     GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+];
+
+/// Categories registered by older builds that must be cleaned up on upgrade/uninstall.
+const LEGACY_CATEGORIES: &[GUID] = &[
+    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
 ];
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -168,6 +176,15 @@ pub fn register_server(hmodule: HMODULE) -> Result<()> {
 
         let cat_mgr: ITfCategoryMgr =
             unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)? };
+        for cat in LEGACY_CATEGORIES {
+            unsafe {
+                let _ = cat_mgr.UnregisterCategory(
+                    &CLSID_ULTIKEY_TEXT_SERVICE,
+                    cat,
+                    &CLSID_ULTIKEY_TEXT_SERVICE,
+                );
+            }
+        }
         for cat in CATEGORIES {
             unsafe {
                 cat_mgr.RegisterCategory(
@@ -193,7 +210,7 @@ pub fn unregister_server() -> Result<()> {
     if let Ok(cat_mgr) =
         unsafe { CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
     {
-        for cat in CATEGORIES {
+        for cat in CATEGORIES.iter().chain(LEGACY_CATEGORIES.iter()) {
             unsafe {
                 let _ = cat_mgr.UnregisterCategory(
                     &CLSID_ULTIKEY_TEXT_SERVICE,
