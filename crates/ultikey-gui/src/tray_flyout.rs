@@ -10,20 +10,22 @@ use ultikey_core::converter::{tcvn3_to_unicode, vni_windows_to_unicode};
 use ultikey_core::{InputMethod, ToneStyle};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
-    DwmSetWindowAttribute,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMNCRP_ENABLED,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS, FW_BOLD,
-    FW_NORMAL, FW_SEMIBOLD, GetDC, GetDeviceCaps, GetMonitorInfoW, HGDIOBJ, InvalidateRect,
-    LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    TRANSPARENT,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt,
+    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS, FW_BOLD, FW_NORMAL,
+    FW_SEMIBOLD, GetDC, GetDeviceCaps, GetMonitorInfoW, HGDIOBJ, InvalidateRect, LOGPIXELSX,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
@@ -35,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSW,
     WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows_core::PCWSTR;
+use windows_core::{PCSTR, PCWSTR};
 
 const FLYOUT_CLASS: &str = "UltiKeyModernTrayFlyoutClass";
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -202,7 +204,6 @@ type EventCallback = Arc<dyn Fn(FlyoutEvent) + Send + Sync>;
 struct FlyoutState {
     hwnd: HWND,
     dpi_scale: f32,
-    dwm_rounded: bool,
     hover: Option<HitId>,
     tracking_mouse: bool,
     last_hidden_at: Option<Instant>,
@@ -299,28 +300,14 @@ pub fn toggle_or_show(
     // Clamp cleanly to monitor work area so the flyout sits right above the tray without clipping.
     let (pos_x, pos_y) = compute_clamped_pos(anchor, w, h, (8.0 * scale).round() as i32);
 
-    let mut need_win10_rgn = false;
     if let Ok(mut guard) = FLYOUT.lock()
         && let Some(st) = guard.as_mut()
     {
         sync_external_config(st);
-        if (st.dpi_scale - scale).abs() > 0.01 && !st.dwm_rounded {
-            need_win10_rgn = true;
-        }
         st.dpi_scale = scale;
         st.hover = None;
         st.tracking_mouse = false;
         st.toast = None;
-    }
-
-    if need_win10_rgn {
-        let r = (10.0 * scale).round() as i32;
-        unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
-            if !rgn.0.is_null() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
-                let _ = DeleteObject(HGDIOBJ(rgn.0));
-            }
-        }
     }
 
     unsafe {
@@ -459,34 +446,14 @@ fn ensure_flyout_window(
         return HWND::default();
     };
 
-    // Native small rounded corners on Windows 11; clean region fallback on Windows 10.
-    let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUNDSMALL;
-    let dwm_ok = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            std::mem::size_of_val(&corner_pref) as u32,
-        )
-        .is_ok()
-    };
-    if !dwm_ok {
-        // Match the 5.0 logical px SDF rounded border cleanly on Windows 10 (ellipse = 2 * radius).
-        let r = (10.0 * scale).round() as i32;
-        unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
-            if !rgn.0.is_null() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
-                let _ = DeleteObject(HGDIOBJ(rgn.0));
-            }
-        }
-    }
+    // Crisp square outer corners (no rounding) + native DWM frosted blur & drop shadow matching main window
+    apply_flyout_glass_backdrop(hwnd);
 
     let cfg_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
     if let Ok(mut guard) = FLYOUT.lock() {
         *guard = Some(FlyoutState {
             hwnd,
             dpi_scale: scale,
-            dwm_rounded: dwm_ok,
             hover: None,
             tracking_mouse: false,
             last_hidden_at: None,
@@ -501,12 +468,99 @@ fn ensure_flyout_window(
     hwnd
 }
 
+#[repr(C)]
+struct FlyoutAccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct FlyoutWcaData {
+    attrib: u32,
+    pv_data: *mut std::ffi::c_void,
+    cb_data: usize,
+}
+
+fn enable_flyout_win10_blur(hwnd: HWND) {
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut FlyoutWcaData) -> i32;
+    let user32_w = to_wide_null("user32.dll");
+    unsafe {
+        let Ok(hmod) = GetModuleHandleW(PCWSTR(user32_w.as_ptr())) else {
+            return;
+        };
+        let Some(proc) = GetProcAddress(hmod, PCSTR(c"SetWindowCompositionAttribute".as_ptr().cast()))
+        else {
+            return;
+        };
+        let set_wca: SetWcaFn = std::mem::transmute(proc);
+        let mut accent = FlyoutAccentPolicy {
+            accent_state: 3, // ACCENT_ENABLE_BLURBEHIND
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        let mut data = FlyoutWcaData {
+            attrib: 19, // WCA_ACCENT_POLICY
+            pv_data: (&mut accent as *mut FlyoutAccentPolicy).cast(),
+            cb_data: std::mem::size_of::<FlyoutAccentPolicy>(),
+        };
+        let _ = set_wca(hwnd, &mut data);
+    }
+}
+
+fn apply_flyout_glass_backdrop(hwnd: HWND) {
+    let dark_mode: i32 = 0;
+    let nc_policy: u32 = DWMNCRP_ENABLED.0 as u32;
+    let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+    let backdrop_acrylic: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+    let sheet_of_glass = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&nc_policy as *const u32).cast(),
+            std::mem::size_of_val(&nc_policy) as u32,
+        );
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &sheet_of_glass);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+        let win11_ok = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&backdrop_acrylic as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+            std::mem::size_of_val(&backdrop_acrylic) as u32,
+        )
+        .is_ok();
+        if !win11_ok {
+            enable_flyout_win10_blur(hwnd);
+        }
+    }
+}
+
 // ============================================================================
 // Pure-Rust Anti-Aliased SDF 2D Canvas on 32-bit BGRA DIBSection
 // ============================================================================
 
 struct Canvas<'a> {
     pixels: &'a mut [u32],
+    alphas: &'a mut [u8],
     w: i32,
     h: i32,
     scale: f32,
@@ -522,18 +576,22 @@ impl Rgb {
 }
 
 impl<'a> Canvas<'a> {
-    fn clear(&mut self, c: Rgb) {
+    fn clear_glass(&mut self, c: Rgb, alpha: u8) {
         let v = 0xFF00_0000 | ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32);
         self.pixels.fill(v);
+        self.alphas.fill(alpha);
     }
 
     #[inline]
-    fn blend_px(&mut self, x: i32, y: i32, c: Rgb, alpha: f32) {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h || alpha <= 0.001 {
+    fn blend_px_alpha(&mut self, x: i32, y: i32, c: Rgb, cov: f32, target_alpha: u8) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || cov <= 0.001 {
             return;
         }
         let idx = (y * self.w + x) as usize;
-        let a = alpha.clamp(0.0, 1.0);
+        let a = cov.clamp(0.0, 1.0);
+        let cur_a = self.alphas[idx] as f32;
+        let next_a = cur_a + (target_alpha as f32 - cur_a) * a;
+        self.alphas[idx] = next_a.round().clamp(0.0, 255.0) as u8;
         if a >= 0.999 {
             self.pixels[idx] =
                 0xFF00_0000 | ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32);
@@ -550,8 +608,69 @@ impl<'a> Canvas<'a> {
         self.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
     }
 
+    #[inline]
+    fn blend_px(&mut self, x: i32, y: i32, c: Rgb, alpha: f32) {
+        self.blend_px_alpha(x, y, c, alpha, 255);
+    }
+
+    /// Soft elevation drop shadow beneath cards, pills, and tiles (matches main Settings window).
+    fn soft_shadow(&mut self, r: RectF, radius: f32, offset_y: f32, blur: f32, max_alpha: f32) {
+        let s = self.scale;
+        let x0 = r.x * s;
+        let y0 = (r.y + offset_y) * s;
+        let x1 = r.right() * s;
+        let y1 = (r.bottom() + offset_y) * s;
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let hw = (x1 - x0) * 0.5;
+        let hh = (y1 - y0) * 0.5;
+        let rad = (radius * s).min(hw).min(hh);
+        let blur_px = (blur * s).max(1.0);
+
+        let min_x = (x0 - blur_px).floor().max(0.0) as i32;
+        let max_x = (x1 + blur_px).ceil().min((self.w - 1) as f32) as i32;
+        let min_y = (y0 - blur_px).floor().max(0.0) as i32;
+        let max_y = (y1 + blur_px).ceil().min((self.h - 1) as f32) as i32;
+
+        for py in min_y..=max_y {
+            let dy = (py as f32 + 0.5 - cy).abs() - (hh - rad);
+            for px in min_x..=max_x {
+                let dx = (px as f32 + 0.5 - cx).abs() - (hw - rad);
+                let out_d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
+                if out_d >= blur_px {
+                    continue;
+                }
+                let t = (1.0 - (out_d.max(0.0) / blur_px)).clamp(0.0, 1.0);
+                let sh_a = t * t * max_alpha;
+                if sh_a <= 0.002 {
+                    continue;
+                }
+                let idx = (py * self.w + px) as usize;
+                let dst = self.pixels[idx];
+                let inv = 1.0 - sh_a;
+                let dr = (((dst >> 16) & 0xFF) as f32 * inv).round() as u32;
+                let dg = (((dst >> 8) & 0xFF) as f32 * inv).round() as u32;
+                let db = ((dst & 0xFF) as f32 * inv).round() as u32;
+                self.pixels[idx] = 0xFF00_0000 | (dr << 16) | (dg << 8) | db;
+                let cur_a = self.alphas[idx] as f32;
+                self.alphas[idx] = (cur_a + (255.0 - cur_a) * sh_a * 0.5).round().min(255.0) as u8;
+            }
+        }
+    }
+
     /// Anti-aliased filled + optional stroked rounded rectangle using exact rounded-box SDF.
     fn round_rect(&mut self, r: RectF, radius: f32, fill: Option<Rgb>, stroke: Option<(Rgb, f32)>) {
+        self.round_rect_alpha(r, radius, fill, 255, stroke);
+    }
+
+    fn round_rect_alpha(
+        &mut self,
+        r: RectF,
+        radius: f32,
+        fill: Option<Rgb>,
+        fill_alpha: u8,
+        stroke: Option<(Rgb, f32)>,
+    ) {
         let s = self.scale;
         let x0 = r.x * s;
         let y0 = r.y * s;
@@ -579,14 +698,14 @@ impl<'a> Canvas<'a> {
                     continue;
                 }
                 if let Some(fc) = fill {
-                    self.blend_px(px, py, fc, fill_cov);
+                    self.blend_px_alpha(px, py, fc, fill_cov, fill_alpha);
                 }
                 if let Some((sc, _)) = stroke {
                     // Inner stroke: from out_d = -sw to out_d = 0
                     let inner_cov = (0.5 - (out_d + sw)).clamp(0.0, 1.0);
                     let ring_cov = (fill_cov - inner_cov).clamp(0.0, 1.0);
                     if ring_cov > 0.0 {
-                        self.blend_px(px, py, sc, ring_cov);
+                        self.blend_px_alpha(px, py, sc, ring_cov, 232);
                     }
                 }
             }
@@ -804,7 +923,7 @@ fn draw_text(
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
+            ANTIALIASED_QUALITY,
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             PCWSTR(face.as_ptr()),
         );
@@ -895,31 +1014,38 @@ fn paint_flyout(hwnd: HWND) {
         };
         let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
 
+        let mut alpha_buf = vec![198u8; (w * h) as usize];
+        let mut pre_text_pixels: Vec<u32> = Vec::new();
         if !bits.is_null() {
             let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
             let mut cv = Canvas {
                 pixels,
+                alphas: &mut alpha_buf,
                 w,
                 h,
                 scale,
             };
-            cv.clear(bg_card);
+            // Bright frosted-glass base (~78% alpha) matching main Settings window
+            cv.clear_glass(bg_card, 198);
 
-            // Subtle outer 1px border
-            cv.round_rect(
+            // Crisp square outer 1px border (zero outer rounding)
+            cv.round_rect_alpha(
                 RectF::new(0.5, 0.5, LOGICAL_W - 1.0, LOGICAL_H - 1.0),
-                5.0,
+                0.0,
                 None,
-                Some((Rgb(212, 212, 218), 1.0)),
+                198,
+                Some((Rgb(186, 192, 204), 1.0)),
             );
 
             // 1. Header: Monochrome borderless U badge + "UltiKey" + "v0.2" + (i)
             let badge = RectF::new(14.0, 13.0, 24.0, 24.0);
-            cv.round_rect(badge, 3.0, Some(Rgb(44, 46, 50)), None);
-            cv.round_rect(
+            cv.soft_shadow(badge, 3.0, 1.5, 4.0, 0.14);
+            cv.round_rect_alpha(badge, 3.0, Some(Rgb(44, 46, 50)), 255, None);
+            cv.round_rect_alpha(
                 RectF::new(16.5, 15.5, 19.0, 19.0),
                 2.0,
                 Some(Rgb(20, 22, 26)),
+                255,
                 None,
             );
             let info_hover = hover == Some(HitId::InfoBtn);
@@ -931,9 +1057,10 @@ fn paint_flyout(hwnd: HWND) {
                 Some((text_muted, 1.15)),
             );
 
-            // 2. Status bar strip (TSF live indicator + Win+Space badge or Clipboard toast)
+            // 2. Status bar strip (frosted white ~87% alpha + soft drop shadow)
             let strip = RectF::new(14.0, 48.0, LOGICAL_W - 28.0, 28.0);
-            cv.round_rect(strip, 4.0, Some(surface_white), Some((border_col, 1.0)));
+            cv.soft_shadow(strip, 4.0, 1.5, 5.0, 0.10);
+            cv.round_rect_alpha(strip, 4.0, Some(surface_white), 222, Some((border_col, 1.0)));
             let dot_col = match &toast {
                 Some((_, false)) => danger_red,
                 Some((_, true)) => ok_green,
@@ -943,22 +1070,24 @@ fn paint_flyout(hwnd: HWND) {
             cv.circle(26.0, strip.cy(), 3.6, Some(dot_col), None);
             if toast.is_none() {
                 let badge_ws = RectF::new(strip.right() - 88.0, strip.y + 4.0, 82.0, 20.0);
-                cv.round_rect(badge_ws, 3.0, Some(bg_card), Some((border_col, 1.0)));
+                cv.round_rect_alpha(badge_ws, 3.0, Some(bg_card), 216, Some((border_col, 1.0)));
             }
 
             cv.hline(14.0, LOGICAL_W - 14.0, 84.0, divider_col);
 
             // 3. Section: KIỂU GÕ (Telex / Simple Telex / VNI)
             let draw_pill = |cv: &mut Canvas<'_>, r: RectF, active: bool, hovered: bool| {
-                let (fill, stroke) = if active {
-                    (if hovered { active_dark_hover } else { active_dark }, None)
+                cv.soft_shadow(r, 4.0, 1.5, 5.0, if active { 0.16 } else { 0.08 });
+                let (fill, fill_a, stroke) = if active {
+                    (if hovered { active_dark_hover } else { active_dark }, 252, None)
                 } else {
                     (
                         if hovered { surface_hover } else { surface_white },
+                        222,
                         Some((border_col, 1.0)),
                     )
                 };
-                cv.round_rect(r, 4.0, Some(fill), stroke);
+                cv.round_rect_alpha(r, 4.0, Some(fill), fill_a, stroke);
             };
             draw_pill(
                 &mut cv,
@@ -995,15 +1124,17 @@ fn paint_flyout(hwnd: HWND) {
 
             // 5. Three tactile feature toggle tiles
             let draw_tile = |cv: &mut Canvas<'_>, r: RectF, active: bool, hovered: bool| {
-                let (fill, stroke) = if active {
-                    (if hovered { active_dark_hover } else { active_dark }, None)
+                cv.soft_shadow(r, 4.0, 2.0, 6.0, if active { 0.18 } else { 0.09 });
+                let (fill, fill_a, stroke) = if active {
+                    (if hovered { active_dark_hover } else { active_dark }, 252, None)
                 } else {
                     (
                         if hovered { surface_hover } else { surface_white },
+                        222,
                         Some((border_col, 1.0)),
                     )
                 };
-                cv.round_rect(r, 4.0, Some(fill), stroke);
+                cv.round_rect_alpha(r, 4.0, Some(fill), fill_a, stroke);
             };
             draw_tile(
                 &mut cv,
@@ -1055,7 +1186,7 @@ fn paint_flyout(hwnd: HWND) {
             ];
             for (r, id) in rows {
                 if hover == Some(id) {
-                    cv.round_rect(r, 4.0, Some(surface_hover), None);
+                    cv.round_rect_alpha(r, 4.0, Some(surface_hover), 220, None);
                 }
             }
             icon_convert(&mut cv, 28.0, layout.act_tcvn3.cy(), text_secondary);
@@ -1067,16 +1198,16 @@ fn paint_flyout(hwnd: HWND) {
 
             // 7. Bottom 3-column dock
             if hover == Some(HitId::DockSettings) {
-                cv.round_rect(layout.dock_settings, 4.0, Some(surface_hover), None);
+                cv.round_rect_alpha(layout.dock_settings, 4.0, Some(surface_hover), 220, None);
             }
             icon_gear(&mut cv, layout.dock_settings.cx(), layout.dock_settings.y + 15.0, text_secondary);
 
             if hover == Some(HitId::DockDoctor) {
-                cv.round_rect(layout.dock_doctor, 4.0, Some(surface_hover), None);
+                cv.round_rect_alpha(layout.dock_doctor, 4.0, Some(surface_hover), 220, None);
             }
             icon_shield(&mut cv, layout.dock_doctor.cx(), layout.dock_doctor.y + 15.0, text_secondary);
 
-            cv.round_rect(
+            cv.round_rect_alpha(
                 layout.dock_exit,
                 4.0,
                 Some(if hover == Some(HitId::DockExit) {
@@ -1084,9 +1215,12 @@ fn paint_flyout(hwnd: HWND) {
                 } else {
                     danger_bg
                 }),
+                220,
                 None,
             );
             icon_power(&mut cv, layout.dock_exit.cx(), layout.dock_exit.y + 15.0, danger_red);
+
+            pre_text_pixels = cv.pixels.to_vec();
         }
 
         // Now paint all razor-sharp ClearType text on top of the AA DIB
@@ -1291,6 +1425,33 @@ fn paint_flyout(hwnd: HWND) {
             danger_red,
             center_f,
         );
+
+        // Restore opaque alpha on GDI-drawn text pixels and premultiply RGB by alpha
+        // so Windows DWM composites true frosted glass blur behind the flyout cleanly.
+        if !bits.is_null() && pre_text_pixels.len() == (w * h) as usize {
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+            for i in 0..pixels.len() {
+                let p = pixels[i];
+                let r = ((p >> 16) & 0xFF) as u32;
+                let g = ((p >> 8) & 0xFF) as u32;
+                let b = (p & 0xFF) as u32;
+                let mut a = alpha_buf[i] as u32;
+                let prev = pre_text_pixels[i];
+                if (p & 0x00FF_FFFF) != (prev & 0x00FF_FFFF) {
+                    let pr = ((prev >> 16) & 0xFF) as i32;
+                    let pg = ((prev >> 8) & 0xFF) as i32;
+                    let pb = (prev & 0xFF) as i32;
+                    let diff = ((r as i32 - pr).abs()
+                        + (g as i32 - pg).abs()
+                        + (b as i32 - pb).abs()) as u32;
+                    a = (a + diff / 2).min(255);
+                }
+                let pr = (r * a + 127) / 255;
+                let pg = (g * a + 127) / 255;
+                let pb = (b * a + 127) / 255;
+                pixels[i] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        }
 
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
 
