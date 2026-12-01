@@ -18,7 +18,7 @@ use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    GetFocus, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW,
     SendInput, VIRTUAL_KEY, VK_BACK,
     VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
@@ -34,7 +34,9 @@ use windows::Win32::UI::TextServices::{
     TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE, TF_MOD_ALT, TF_MOD_CONTROL,
     TF_MOD_SHIFT, TF_PRESERVEDKEY, TS_SD_READONLY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, PostMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
+};
 use windows_core::{BOOL, ComObjectInterface, Interface, PCWSTR, Result, implement};
 
 const TRAY_WINDOW_CLASS: &str = "UltiKeyModernTrayHiddenClass";
@@ -320,6 +322,43 @@ fn send_multiline_via_sendinput(text: &str) -> bool {
     }
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
     sent == inputs.len() as u32
+}
+
+/// Build a balanced down+up `SendInput` pair to forward `VK_RETURN` or `VK_TAB` strictly AFTER
+/// `OnKeyDown` finishes `CommitAndEnd`. Because Windows `GetMessageW` always drains sent/posted
+/// `WM_IME_COMPOSITION` / `WM_IME_ENDCOMPOSITION` messages before hardware input (`QS_KEY`),
+/// CUAS hosts (such as File Explorer's inline New Folder / Rename `Edit` box) are guaranteed to
+/// commit the underlined word before receiving `Enter` or `Tab`.
+pub(crate) fn build_commit_trigger_sendinput_events(vk: VIRTUAL_KEY) -> [INPUT; 2] {
+    let mut inputs = Vec::with_capacity(2);
+    push_vk_input(&mut inputs, vk, false);
+    push_vk_input(&mut inputs, vk, true);
+    [inputs[0], inputs[1]]
+}
+
+fn forward_commit_trigger_key(vk: VIRTUAL_KEY, orig_lparam: LPARAM) {
+    let inputs = build_commit_trigger_sendinput_events(vk);
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent == inputs.len() as u32 {
+        return;
+    }
+    // AppContainer / UWP fallback where SendInput is blocked by UIPI: post FIFO to the thread's
+    // own focused HWND so WM_KEYDOWN/WM_KEYUP land strictly after CommitAndEnd.
+    let focus = unsafe { GetFocus() };
+    if !focus.0.is_null() {
+        let scan_bits = if (orig_lparam.0 & 0x00FF_0000) != 0 {
+            orig_lparam.0 & 0x01FF_0000
+        } else {
+            let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as isize };
+            (scan & 0xFF) << 16
+        };
+        let down_lp = LPARAM(scan_bits | 1);
+        let up_lp = LPARAM(scan_bits | 1 | (0xC000_0000_u32 as isize));
+        unsafe {
+            let _ = PostMessageW(Some(focus), WM_KEYDOWN, WPARAM(vk.0 as usize), down_lp);
+            let _ = PostMessageW(Some(focus), WM_KEYUP, WPARAM(vk.0 as usize), up_lp);
+        }
+    }
 }
 
 /// Standalone modifier key-downs that must NEVER prematurely commit an active composition
@@ -779,17 +818,11 @@ impl UltiKeyTextService_Impl {
             return true;
         }
 
-        if vk == VK_BACK.0 || vk == VK_SPACE.0 {
+        // Eat Backspace, Space, Enter, and Tab while composing so CommitAndEnd runs inside
+        // OnKeyDown (never OnTestKeyDown) before CUAS/Explorer Edit controls receive Enter/Tab
+        // and discard the uncommitted underlined word.
+        if vk == VK_BACK.0 || vk == VK_SPACE.0 || vk == VK_RETURN.0 || vk == VK_TAB.0 {
             return composing;
-        }
-
-        // Eat Enter & Tab for multi-line or `{cursor}` macros so the trigger key never leaks into
-        // the expanded snippet, submits a chat form, or jumps focus before `SendInput` finishes.
-        if composing
-            && (vk == VK_RETURN.0 || vk == VK_TAB.0)
-            && (self.pending_macro_is_multiline() || self.pending_macro_has_cursor())
-        {
-            return true;
         }
 
         if let Some(ch) = vk_to_us_qwerty(vk) {
@@ -959,7 +992,7 @@ impl UltiKeyTextService_Impl {
         notify_tray_ve_state(next_enabled, true);
     }
 
-    fn handle_key_down(&self, context: &ITfContext, wparam: WPARAM, _lparam: LPARAM) -> bool {
+    fn handle_key_down(&self, context: &ITfContext, wparam: WPARAM, lparam: LPARAM) -> bool {
         self.reload_config_if_changed();
 
         let vk = wparam.0 as u16;
@@ -1067,14 +1100,18 @@ impl UltiKeyTextService_Impl {
             return false;
         }
 
-        // 2b. Enter & Tab for multi-line or `{cursor}` macros eaten cleanly so trigger keys never
-        //     leak into the expanded snippet, submit a chat form, or jump focus before `SendInput`.
-        if self.is_composing()
-            && (vk == VK_RETURN.0 || vk == VK_TAB.0)
-            && (self.pending_macro_is_multiline() || self.pending_macro_has_cursor())
-        {
+        // 2b. Enter & Tab while composing: always commit cleanly inside OnKeyDown first so CUAS
+        //     hosts (e.g. File Explorer New Folder / Rename) flush GCS_RESULTSTR into the Edit
+        //     buffer before seeing Enter/Tab. Re-emit the trigger key afterward unless a
+        //     multi-line or `{cursor}` macro intentionally swallows it.
+        if self.is_composing() && (vk == VK_RETURN.0 || vk == VK_TAB.0) {
+            let swallow_trigger =
+                self.pending_macro_is_multiline() || self.pending_macro_has_cursor();
             let (committed, left_steps, _) = self.finalize_buffer_with_boundary(None, true);
             self.commit_text_cleanly(context, committed, left_steps);
+            if !swallow_trigger {
+                forward_commit_trigger_key(VIRTUAL_KEY(vk), lparam);
+            }
             return true;
         }
 
@@ -1606,7 +1643,9 @@ mod tests {
                 !svc_obj.pending_macro_is_multiline(),
                 "default macro {key} must stay single-line"
             );
-            assert!(!svc_obj.should_eat_key(None, WPARAM(VK_RETURN.0 as usize), LPARAM(0)));
+            // Enter & Tab are eaten while composing so OnKeyDown commits cleanly before forwarding
+            assert!(svc_obj.should_eat_key(None, WPARAM(VK_RETURN.0 as usize), LPARAM(0)));
+            assert!(svc_obj.should_eat_key(None, WPARAM(VK_TAB.0 as usize), LPARAM(0)));
             assert!(svc_obj.should_eat_key(None, WPARAM(VK_SPACE.0 as usize), LPARAM(0)));
 
             let (out, left_steps, has_cursor) = svc_obj.finalize_buffer_with_boundary(Some(' '), true);
@@ -1619,6 +1658,9 @@ mod tests {
             );
             assert!(!out.contains('\n'), "default macro {key} unexpectedly had newline");
             assert!(!svc_obj.is_composing());
+            // Once committed (not composing), forwarded Enter & Tab must pass straight through
+            assert!(!svc_obj.should_eat_key(None, WPARAM(VK_RETURN.0 as usize), LPARAM(0)));
+            assert!(!svc_obj.should_eat_key(None, WPARAM(VK_TAB.0 as usize), LPARAM(0)));
         }
 
         // 2. Verify custom multi-line macro still builds balanced SendInput events cleanly
@@ -1834,5 +1876,49 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn enter_and_tab_eat_while_composing_and_build_balanced_forward_inputs() {
+        let _guard = TEST_COM_LOCK.lock().unwrap();
+        let svc = UltiKeyTextService::new();
+        {
+            let mut st = svc.state.borrow_mut();
+            st.app_cfg = AppConfig::default();
+            st.engine.config = st.app_cfg.to_engine_config(None);
+            for ch in "mucj".chars() {
+                st.engine.push_char(ch);
+            }
+        }
+        let svc_obj = windows_core::ComObject::new(svc);
+
+        assert!(svc_obj.is_composing());
+        assert!(svc_obj.should_eat_key(None, WPARAM(VK_RETURN.0 as usize), LPARAM(0)));
+        assert!(svc_obj.should_eat_key(None, WPARAM(VK_TAB.0 as usize), LPARAM(0)));
+
+        let (committed, left_steps, has_cursor) =
+            svc_obj.finalize_buffer_with_boundary(None, true);
+        assert_eq!(committed, "mục");
+        assert_eq!(left_steps, 0);
+        assert!(!has_cursor);
+        assert!(!svc_obj.is_composing());
+
+        // Forwarded Enter/Tab after commit must pass straight through without recursion.
+        assert!(!svc_obj.should_eat_key(None, WPARAM(VK_RETURN.0 as usize), LPARAM(0)));
+        assert!(!svc_obj.should_eat_key(None, WPARAM(VK_TAB.0 as usize), LPARAM(0)));
+
+        for vk in [VK_RETURN, VK_TAB] {
+            let evs = build_commit_trigger_sendinput_events(vk);
+            unsafe {
+                let down = evs[0].Anonymous.ki;
+                let up = evs[1].Anonymous.ki;
+                assert_eq!(down.wVk, vk);
+                assert_eq!(up.wVk, vk);
+                assert!(!down.dwFlags.contains(KEYEVENTF_KEYUP));
+                assert!(up.dwFlags.contains(KEYEVENTF_KEYUP));
+            }
+        }
+
+        drop(svc_obj);
     }
 }
