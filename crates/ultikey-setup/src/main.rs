@@ -58,6 +58,7 @@ const ID_CHK_AUTOSTART: usize = 102;
 const ID_CHK_LAUNCH: usize = 103;
 const ID_PROGRESS: usize = 104;
 const ID_LBL_STATUS: usize = 105;
+const ID_CHK_RESTART_EXPLORER: usize = 106;
 const ID_BTN_INSTALL: usize = 201;
 const ID_BTN_UNINSTALL: usize = 202;
 const ID_BTN_CLOSE: usize = 203;
@@ -67,6 +68,7 @@ struct SetupUi {
     chk_shortcuts: HWND,
     chk_autostart: HWND,
     chk_launch: HWND,
+    chk_restart_explorer: HWND,
     progress: HWND,
     lbl_status: HWND,
     btn_install: HWND,
@@ -328,10 +330,24 @@ fn build_ui(hwnd: HWND, hinstance: HINSTANCE) -> SetupUi {
         ID_CHK_LAUNCH,
         font_regular,
     );
+    let chk_restart_explorer = create_ctrl(
+        hwnd,
+        hinstance,
+        "BUTTON",
+        "Khởi động lại Windows Explorer khi nâng cấp (nạp ngay DLL mới)",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+        s(24, dpi),
+        s(210, dpi),
+        s(440, dpi),
+        s(24, dpi),
+        ID_CHK_RESTART_EXPLORER,
+        font_regular,
+    );
 
     set_checked(chk_shortcuts, true);
     set_checked(chk_autostart, true);
     set_checked(chk_launch, true);
+    set_checked(chk_restart_explorer, already_installed);
 
     let progress = create_ctrl(
         hwnd,
@@ -340,7 +356,7 @@ fn build_ui(hwnd: HWND, hinstance: HINSTANCE) -> SetupUi {
         "",
         WS_CHILD | WS_VISIBLE,
         s(24, dpi),
-        s(222, dpi),
+        s(250, dpi),
         s(436, dpi),
         s(16, dpi),
         ID_PROGRESS,
@@ -361,7 +377,7 @@ fn build_ui(hwnd: HWND, hinstance: HINSTANCE) -> SetupUi {
         },
         WS_CHILD | WS_VISIBLE,
         s(24, dpi),
-        s(246, dpi),
+        s(274, dpi),
         s(436, dpi),
         s(22, dpi),
         ID_LBL_STATUS,
@@ -375,7 +391,7 @@ fn build_ui(hwnd: HWND, hinstance: HINSTANCE) -> SetupUi {
         if already_installed { "Cập nhật UltiKey" } else { "Cài đặt UltiKey" },
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
         s(24, dpi),
-        s(284, dpi),
+        s(312, dpi),
         s(150, dpi),
         s(34, dpi),
         ID_BTN_INSTALL,
@@ -389,7 +405,7 @@ fn build_ui(hwnd: HWND, hinstance: HINSTANCE) -> SetupUi {
         "Gỡ cài đặt",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
         s(186, dpi),
-        s(284, dpi),
+        s(312, dpi),
         s(120, dpi),
         s(34, dpi),
         ID_BTN_UNINSTALL,
@@ -403,7 +419,7 @@ fn build_ui(hwnd: HWND, hinstance: HINSTANCE) -> SetupUi {
         "Đóng",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
         s(370, dpi),
-        s(284, dpi),
+        s(312, dpi),
         s(90, dpi),
         s(34, dpi),
         ID_BTN_CLOSE,
@@ -415,6 +431,7 @@ fn build_ui(hwnd: HWND, hinstance: HINSTANCE) -> SetupUi {
         chk_shortcuts,
         chk_autostart,
         chk_launch,
+        chk_restart_explorer,
         progress,
         lbl_status,
         btn_install,
@@ -437,6 +454,7 @@ fn handle_command(cmd_id: usize) {
                 u.chk_shortcuts,
                 u.chk_autostart,
                 u.chk_launch,
+                u.chk_restart_explorer,
                 u.progress,
                 u.lbl_status,
                 u.btn_install,
@@ -450,6 +468,7 @@ fn handle_command(cmd_id: usize) {
         chk_shortcuts,
         chk_autostart,
         chk_launch,
+        chk_restart_explorer,
         progress,
         lbl_status,
         btn_install,
@@ -477,6 +496,7 @@ fn handle_command(cmd_id: usize) {
                 create_shortcuts: is_checked(chk_shortcuts),
                 autostart: is_checked(chk_autostart),
                 launch_after: is_checked(chk_launch),
+                restart_explorer_on_upgrade: is_checked(chk_restart_explorer),
             };
             unsafe {
                 let _ = EnableWindow(btn_install, false);
@@ -726,7 +746,7 @@ fn main() {
 
     let dpi = get_dpi();
     let win_w = s(500, dpi);
-    let win_h = s(376, dpi);
+    let win_h = s(404, dpi);
     let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let x = ((sx - win_w) / 2).max(40);

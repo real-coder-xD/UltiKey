@@ -1,0 +1,602 @@
+// Rust | crates/ultikey-gui/src/tabs/tools.rs | Encoding converter, JSON backup/restore, TSF Doctor & update checker
+
+use crate::*;
+
+impl UltiKeyApp {
+    fn apply_clipboard_transform(&mut self, label: &str, f: impl FnOnce(&str) -> String) {
+        let Some(src) = clipboard::get_clipboard_text().filter(|s| !s.is_empty()) else {
+            self.status_msg = "Clipboard đang trống hoặc không chứa văn bản".to_string();
+            self.status_ok = false;
+            return;
+        };
+        let converted = f(&src);
+        if converted == src {
+            self.tool_preview = converted.chars().take(400).collect();
+            self.status_msg = format!("Clipboard không có ký tự thay đổi khi {label}");
+            self.status_ok = true;
+            return;
+        }
+        if clipboard::set_clipboard_text(&converted) {
+            self.tool_preview = converted.chars().take(400).collect();
+            self.status_msg = format!("Đã {label} vào Clipboard — nhấn Ctrl+V để dán");
+            self.status_ok = true;
+        } else {
+            self.status_msg = "Không ghi được vào Clipboard".to_string();
+            self.status_ok = false;
+        }
+    }
+
+    pub(crate) fn render_tools_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.label(
+            RichText::new("Công cụ & Sao lưu")
+                .size(20.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.label(
+            RichText::new("Chuyển mã tiếng Việt trên Clipboard (TCVN3, VNI-Windows), sửa CapsLock và sao lưu cấu hình.")
+                .size(12.5)
+                .color(p.text_secondary),
+        );
+        ui.add_space(12.0);
+
+        section_card(
+            ui,
+            p,
+            Some("PHÍM TẮT TOÀN CỤC (HOẠT ĐỘNG Ở MỌI ỨNG DỤNG)"),
+            |ui| {
+                setting_row(
+                    ui,
+                    p,
+                    "Bật phím tắt toàn cục (Ctrl+Shift+F6..F9)",
+                    "Chuyển mã Clipboard hoặc đổi Telex/VNI ngay từ Word, Zalo, Chrome mà không cần mở UltiKey",
+                    |ui| {
+                        if toggle_switch(ui, &mut self.cfg.global_hotkeys, p).changed() {
+                            self.save_config(if self.cfg.global_hotkeys {
+                                "Đã bật phím tắt toàn cục (Ctrl+Shift+F6..F9)"
+                            } else {
+                                "Đã tắt phím tắt toàn cục"
+                            });
+                        }
+                    },
+                );
+                ui.add_space(6.0);
+                card_divider(ui, p);
+                egui::Grid::new("global_hotkeys_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        for &(shortcut, desc) in &[
+                            (
+                                "Ctrl + Shift + F6",
+                                "Tự động sửa font lỗi Clipboard (Unicode tổ hợp NFD / TCVN3 / VNI -> Unicode NFC)",
+                            ),
+                            ("Ctrl + Shift + F7", "Bỏ dấu tiếng Việt trên Clipboard"),
+                            ("Ctrl + Shift + F8", "Đảo chữ HOA / thường trên Clipboard (sửa lỗi CapsLock)"),
+                            ("Ctrl + Shift + F9", "Đổi nhanh kiểu gõ Telex -> Simple Telex -> VNI"),
+                        ] {
+                            keycap_badge(ui, p, shortcut);
+                            ui.label(RichText::new(desc).size(12.0).color(p.text_secondary));
+                            ui.end_row();
+                        }
+                    });
+            },
+        );
+
+        ui.add_space(12.0);
+
+        section_card(
+            ui,
+            p,
+            Some("CHUYỂN MÃ & XỬ LÝ CLIPBOARD (1 CLICK)"),
+            |ui| {
+                ui.label(
+                    RichText::new(
+                        "Copy đoạn văn bản (Ctrl+C), bấm nút bên dưới rồi dán lại (Ctrl+V).",
+                    )
+                    .size(12.0)
+                    .color(p.text_secondary),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::Refresh),
+                        "Tự động sửa font (NFD / TCVN3 / VNI)",
+                        ButtonTone::Primary,
+                    )
+                    .clicked()
+                    {
+                        if let Some(src) = clipboard::get_clipboard_text().filter(|s| !s.is_empty())
+                        {
+                            let (enc, converted) = auto_legacy_to_unicode(&src);
+                            match enc {
+                                LegacyEncoding::UnicodeNfd
+                                | LegacyEncoding::Tcvn3
+                                | LegacyEncoding::VniWindows => {
+                                    let tag = match enc {
+                                        LegacyEncoding::UnicodeNfd => "Unicode tổ hợp (NFD)",
+                                        LegacyEncoding::Tcvn3 => "TCVN3",
+                                        LegacyEncoding::VniWindows => "VNI-Windows",
+                                        LegacyEncoding::AlreadyUnicode => "Unicode",
+                                    };
+                                    if clipboard::set_clipboard_text(&converted) {
+                                        self.tool_preview = converted.chars().take(400).collect();
+                                        self.status_msg = format!(
+                                            "Đã tự động chuyển {tag} -> Unicode NFC vào Clipboard — bấm Ctrl+V để dán"
+                                        );
+                                        self.status_ok = true;
+                                    } else {
+                                        self.status_msg =
+                                            "Không ghi được vào Clipboard".to_string();
+                                        self.status_ok = false;
+                                    }
+                                }
+                                LegacyEncoding::AlreadyUnicode => {
+                                    self.tool_preview = converted.chars().take(400).collect();
+                                    self.status_msg =
+                                        "Văn bản trong Clipboard đã là Unicode dựng sẵn chuẩn"
+                                            .to_string();
+                                    self.status_ok = true;
+                                }
+                            }
+                        } else {
+                            self.status_msg =
+                                "Clipboard đang trống hoặc không chứa văn bản".to_string();
+                            self.status_ok = false;
+                        }
+                    }
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::Refresh),
+                        "Unicode tổ hợp (NFD) -> dựng sẵn (NFC)",
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                    {
+                        self.apply_clipboard_transform(
+                            "chuẩn hóa Unicode NFD -> NFC",
+                            nfd_to_nfc,
+                        );
+                    }
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::Refresh),
+                        "TCVN3 (ABC) -> Unicode",
+                        ButtonTone::Primary,
+                    )
+                    .clicked()
+                    {
+                        self.apply_clipboard_transform("chuyển TCVN3 -> Unicode", tcvn3_to_unicode);
+                    }
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::Refresh),
+                        "VNI-Windows -> Unicode",
+                        ButtonTone::Primary,
+                    )
+                    .clicked()
+                    {
+                        self.apply_clipboard_transform(
+                            "chuyển VNI-Windows -> Unicode",
+                            vni_windows_to_unicode,
+                        );
+                    }
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::Refresh),
+                        "VIQR -> Unicode",
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                    {
+                        self.apply_clipboard_transform("chuyển VIQR -> Unicode", viqr_to_unicode);
+                    }
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::Refresh),
+                        "Unicode -> TCVN3",
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                    {
+                        self.apply_clipboard_transform(
+                            "chuyển Unicode -> TCVN3 (.VnTime)",
+                            unicode_to_tcvn3,
+                        );
+                    }
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::Refresh),
+                        "Unicode -> VNI",
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                    {
+                        self.apply_clipboard_transform(
+                            "chuyển Unicode -> VNI-Windows",
+                            unicode_to_vni_windows,
+                        );
+                    }
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::External),
+                        "Chuyển mã file (.txt / .rtf)...",
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.spawn_file_dialog(&ctx, FileDialogAction::ConvertTextOrRtfFile, || {
+                            file_dialog::pick_open_file(
+                                "Chọn tệp .txt hoặc .rtf cần chuyển mã sang Unicode",
+                                None,
+                                &[
+                                    ("Văn bản & RTF (*.txt;*.rtf)", "*.txt;*.rtf"),
+                                    ("Tất cả tệp (*.*)", "*.*"),
+                                ],
+                            )
+                        });
+                    }
+                    if icon_action_button(ui, p, None, "Bỏ dấu tiếng Việt", ButtonTone::Secondary)
+                        .clicked()
+                    {
+                        self.apply_clipboard_transform(
+                            "bỏ dấu tiếng Việt",
+                            strip_vietnamese_diacritics,
+                        );
+                    }
+                    if icon_action_button(
+                        ui,
+                        p,
+                        None,
+                        "Sửa lỗi CapsLock (Đảo HOA/thường)",
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                    {
+                        self.apply_clipboard_transform("đảo HOA/thường", invert_case);
+                    }
+                    if icon_action_button(ui, p, None, "Viết Hoa Đầu Từ", ButtonTone::Secondary)
+                        .clicked()
+                    {
+                        self.apply_clipboard_transform("chuyển Viết Hoa Đầu Từ", to_title_case);
+                    }
+                    if icon_action_button(ui, p, None, "CHỮ IN HOA", ButtonTone::Secondary)
+                        .clicked()
+                    {
+                        self.apply_clipboard_transform("chuyển IN HOA", |s| s.to_uppercase());
+                    }
+                    if icon_action_button(ui, p, None, "chữ thường", ButtonTone::Secondary)
+                        .clicked()
+                    {
+                        self.apply_clipboard_transform("chuyển chữ thường", |s| {
+                            s.to_lowercase()
+                        });
+                    }
+                });
+
+                if !self.tool_preview.is_empty() {
+                    ui.add_space(10.0);
+                    card_divider(ui, p);
+                    ui.label(
+                        RichText::new("Kết quả mới nhất trong Clipboard:")
+                            .size(11.5)
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(p.bg_input)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(&self.tool_preview)
+                                    .size(12.5)
+                                    .color(p.text_primary),
+                            );
+                        });
+                }
+            },
+        );
+
+        ui.add_space(12.0);
+
+        section_card(
+            ui,
+            p,
+            Some("SAO LƯU & KHÔI PHỤC CẤU HÌNH (JSON)"),
+            |ui| {
+                ui.label(
+                RichText::new("Xuất/nhập toàn bộ Macro, danh sách App thông minh và kiểu gõ riêng theo ứng dụng.")
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+                ui.add_space(6.0);
+                ui.add(
+                    TextEdit::singleline(&mut self.backup_path_input)
+                        .hint_text(r"C:\Users\...\Desktop\ultikey-backup.json")
+                        .desired_width(ui.available_width())
+                        .margin(Margin::symmetric(10, 7)),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::External),
+                        "Xuất cấu hình (.json)...",
+                        ButtonTone::Primary,
+                    )
+                    .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        let hint_path = PathBuf::from(self.backup_path_input.trim());
+                        let init_dir = hint_path.parent().map(|d| d.to_path_buf());
+                        let default_name = hint_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("ultikey-backup.json")
+                            .to_string();
+                        self.spawn_file_dialog(&ctx, FileDialogAction::ExportBackupJson, move || {
+                            file_dialog::pick_save_file(
+                                "Lưu bản sao lưu cấu hình UltiKey",
+                                &default_name,
+                                "json",
+                                init_dir.as_deref(),
+                                &[
+                                    ("UltiKey Config (*.json)", "*.json"),
+                                    ("Tất cả tệp (*.*)", "*.*"),
+                                ],
+                            )
+                        });
+                    }
+                    if icon_action_button(
+                        ui,
+                        p,
+                        Some(ActionIcon::Refresh),
+                        "Nhập từ file (.json)...",
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        let hint_path = PathBuf::from(self.backup_path_input.trim());
+                        let init_dir = if hint_path.is_dir() {
+                            Some(hint_path)
+                        } else {
+                            hint_path.parent().map(|d| d.to_path_buf())
+                        };
+                        self.spawn_file_dialog(&ctx, FileDialogAction::ImportBackupJson, move || {
+                            file_dialog::pick_open_file(
+                                "Chọn tệp sao lưu cấu hình UltiKey",
+                                init_dir.as_deref(),
+                                &[
+                                    ("UltiKey Config (*.json)", "*.json"),
+                                    ("Tất cả tệp (*.*)", "*.*"),
+                                ],
+                            )
+                        });
+                    }
+                });
+            },
+        );
+
+        ui.add_space(12.0);
+
+        // Live Windows TSF Health Doctor
+        section_card(
+            ui,
+            p,
+            Some("KIỂM TRA SỨC KHỎE WINDOWS TSF (DOCTOR)"),
+            |ui| {
+                ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Kiểm tra DLL 64-bit, 32-bit WoW64, đăng ký COM CLSID, cấu hình và log lỗi.")
+                        .size(12.0)
+                        .color(p.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_action_button(ui, p, Some(ActionIcon::Refresh), "Quét lại", ButtonTone::Secondary)
+                        .clicked()
+                    {
+                        self.doctor_checks = run_tsf_doctor();
+                        self.status_msg = "Đã hoàn tất kiểm tra sức khỏe TSF".to_string();
+                        self.status_ok = true;
+                    }
+                });
+            });
+
+                if self.doctor_checks.is_empty() {
+                    self.doctor_checks = run_tsf_doctor();
+                }
+
+                ui.add_space(6.0);
+                for (i, chk) in self.doctor_checks.iter().enumerate() {
+                    if i > 0 {
+                        card_divider(ui, p);
+                    }
+                    let col = match chk.status {
+                        CheckStatus::Ok => p.ok_green,
+                        CheckStatus::Warn => p.warn_amber,
+                        CheckStatus::Error => p.vi_red,
+                    };
+                    ui.horizontal(|ui| {
+                        status_dot(ui, col);
+                        ui.label(
+                            RichText::new(&chk.name)
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(&chk.detail)
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    });
+                }
+            },
+        );
+
+        ui.add_space(12.0);
+
+        // GitHub Releases Update Checker
+        section_card(
+            ui,
+            p,
+            Some("CẬP NHẬT PHIÊN BẢN (GITHUB RELEASES)"),
+            |ui| {
+                let mut trigger_check = false;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Phiên bản hiện tại: v{CURRENT_VERSION}"))
+                            .size(12.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn_label = if self.update_checking {
+                            "Đang kiểm tra..."
+                        } else {
+                            "Kiểm tra cập nhật"
+                        };
+                        if icon_action_button(
+                            ui,
+                            p,
+                            Some(ActionIcon::Refresh),
+                            btn_label,
+                            ButtonTone::Primary,
+                        )
+                        .clicked()
+                            && !self.update_checking
+                        {
+                            trigger_check = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("GitHub Repo:")
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                    let w = (ui.available_width() - 8.0).max(160.0);
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut self.update_repo_input)
+                            .hint_text("owner/UltiKey (vd: tenban/UltiKey)")
+                            .desired_width(w)
+                            .margin(Margin::symmetric(10, 6)),
+                    );
+                    let enter_pressed =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if resp.lost_focus() {
+                        let trimmed = self.update_repo_input.trim().to_string();
+                        self.update_repo_input = trimmed.clone();
+                        if self.cfg.update_repo != trimmed {
+                            self.cfg.update_repo = trimmed;
+                            self.save_config("Đã lưu địa chỉ GitHub Repo");
+                        }
+                    }
+                    if enter_pressed && !self.update_checking {
+                        trigger_check = true;
+                    }
+                });
+
+                if trigger_check {
+                    let repo = self.update_repo_input.trim().to_string();
+                    self.update_repo_input = repo.clone();
+                    if self.cfg.update_repo != repo {
+                        self.cfg.update_repo = repo.clone();
+                        self.save_config("Đang kiểm tra bản phát hành mới trên GitHub...");
+                    } else if !repo.is_empty() {
+                        self.status_msg =
+                            "Đang kiểm tra bản phát hành mới trên GitHub...".to_string();
+                        self.status_ok = true;
+                    }
+                    self.update_checking = true;
+                    self.update_result = None;
+                    let (tx, rx) = mpsc::channel();
+                    let ctx_clone = ui.ctx().clone();
+                    self.update_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let res = check_latest_release(&repo);
+                        let _ = tx.send(res);
+                        ctx_clone.request_repaint();
+                    });
+                }
+
+                if let Some(res) = &self.update_result {
+                    ui.add_space(8.0);
+                    card_divider(ui, p);
+                    match res {
+                        Ok(info) if info.is_newer => {
+                            let dl_url = info.html_url.clone();
+                            ui.horizontal(|ui| {
+                                status_dot(ui, p.ok_green);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Đã có bản mới {} (hiện tại v{CURRENT_VERSION})",
+                                        info.tag
+                                    ))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text_primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_action_button(
+                                            ui,
+                                            p,
+                                            Some(ActionIcon::External),
+                                            "Mở trang tải về",
+                                            ButtonTone::Secondary,
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = Command::new("explorer.exe").arg(&dl_url).spawn();
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                        Ok(info) => {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, p.ok_green);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Bạn đang dùng phiên bản mới nhất ({}).",
+                                        info.tag
+                                    ))
+                                    .size(12.0)
+                                    .color(p.text_secondary),
+                                );
+                            });
+                        }
+                        Err(err) => {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, p.warn_amber);
+                                ui.label(RichText::new(err).size(12.0).color(p.text_secondary));
+                            });
+                        }
+                    }
+                }
+            },
+        );
+    }
+}

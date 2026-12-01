@@ -63,8 +63,10 @@ jobs:
               # Sign inner payloads BEFORE compiling UltiKeySetup.exe so embedded DLLs/EXEs are signed
               .\scripts\sign-local.ps1 -PfxPath $pfx -PfxPassword $env:SIGN_PFX_PASSWORD -PayloadsOnly
             }
+            cargo clippy --manifest-path crates/ultikey-setup/Cargo.toml -- -D warnings
             cargo build --release --manifest-path crates/ultikey-setup/Cargo.toml
             Copy-Item "crates/ultikey-setup/target/release/ultikey-setup.exe" "UltiKeySetup.exe" -Force
+            Copy-Item "crates/ultikey-setup/payload/UltiKey.exe" "UltiKey.exe" -Force
             if ($pfx) {
               .\scripts\sign-local.ps1 -PfxPath $pfx -PfxPassword $env:SIGN_PFX_PASSWORD
             }
@@ -77,6 +79,7 @@ jobs:
         run: |
           $files = @(
             "UltiKeySetup.exe",
+            "UltiKey.exe",
             "target/aarch64-pc-windows-msvc/release/ultikey_tsf.dll"
           ) | Where-Object { Test-Path $_ }
           $lines = foreach ($f in $files) {
@@ -92,6 +95,7 @@ jobs:
           name: ultikey-windows-release
           path: |
             UltiKeySetup.exe
+            UltiKey.exe
             target/aarch64-pc-windows-msvc/release/ultikey_tsf.dll
             SHA256SUMS.txt
 
@@ -102,5 +106,6 @@ jobs:
           generate_release_notes: true
           files: |
             UltiKeySetup.exe
+            UltiKey.exe
             target/aarch64-pc-windows-msvc/release/ultikey_tsf.dll
             SHA256SUMS.txt

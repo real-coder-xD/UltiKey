@@ -60,6 +60,7 @@ pub struct InstallOptions {
     pub create_shortcuts: bool,
     pub autostart: bool,
     pub launch_after: bool,
+    pub restart_explorer_on_upgrade: bool,
 }
 
 impl Default for InstallOptions {
@@ -68,6 +69,7 @@ impl Default for InstallOptions {
             create_shortcuts: true,
             autostart: true,
             launch_after: true,
+            restart_explorer_on_upgrade: false,
         }
     }
 }
@@ -273,9 +275,11 @@ fn sweep_old_dlls(dir: &Path) {
     }
 }
 
-fn write_file_with_hotswap(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Write file directly, or hot-swap via rename + `MOVEFILE_DELAY_UNTIL_REBOOT` if locked.
+/// Returns `Ok(true)` if a hot-swap rename was required (meaning an active process held the old file).
+fn write_file_with_hotswap(path: &Path, bytes: &[u8]) -> Result<bool, String> {
     if fs::write(path, bytes).is_ok() {
-        return Ok(());
+        return Ok(false);
     }
     // Locked by an open Windows process -> hot-swap rename and schedule old file cleanup on reboot
     let stamp = SystemTime::now()
@@ -298,7 +302,8 @@ fn write_file_with_hotswap(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = MoveFileExW(PCWSTR(backup_w.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
     }
 
-    fs::write(path, bytes).map_err(|e| format!("Không ghi được {}: {e}", path.display()))
+    fs::write(path, bytes).map_err(|e| format!("Không ghi được {}: {e}", path.display()))?;
+    Ok(true)
 }
 
 fn set_reg_sz(hkey: HKEY, name: &str, value: &str) {
@@ -509,100 +514,147 @@ fn shortcut_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Duplicate the logged-in desktop user's unelevated primary token from `explorer.exe`.
+/// Caller owns the returned `HANDLE` and must release it with `CloseHandle`.
+fn duplicate_shell_primary_token() -> Option<HANDLE> {
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.0.is_null() {
+            return None;
+        }
+        let mut shell_pid = 0u32;
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+        if shell_pid == 0 {
+            return None;
+        }
+        let shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid).ok()?;
+        let mut shell_tok = HANDLE::default();
+        let mut primary_tok = HANDLE::default();
+        let dup_ok = OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &mut shell_tok).is_ok() && {
+            let ok = DuplicateTokenEx(
+                shell_tok,
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary_tok,
+            )
+            .is_ok();
+            let _ = CloseHandle(shell_tok);
+            ok
+        };
+        let _ = CloseHandle(shell_proc);
+        if dup_ok { Some(primary_tok) } else { None }
+    }
+}
+
+fn spawn_with_primary_token(primary_tok: HANDLE, exe_path: &Path) -> bool {
+    unsafe {
+        let app_w = to_wide_null(&exe_path.to_string_lossy());
+        let work_dir_w = exe_path
+            .parent()
+            .map(|p| to_wide_null(&p.to_string_lossy()));
+        let mut desktop_w = to_wide_null(r"winsta0\default");
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let try_spawn = |flags: CREATE_PROCESS_LOGON_FLAGS, pi: &mut PROCESS_INFORMATION| {
+            let mut cmd_w = to_wide_null(&format!("\"{}\"", exe_path.display()));
+            CreateProcessWithTokenW(
+                primary_tok,
+                flags,
+                PCWSTR(app_w.as_ptr()),
+                Some(PWSTR(cmd_w.as_mut_ptr())),
+                CREATE_NEW_PROCESS_GROUP,
+                None,
+                work_dir_w
+                    .as_ref()
+                    .map(|w| PCWSTR(w.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                &si,
+                pi,
+            )
+        };
+        let res = try_spawn(CREATE_PROCESS_LOGON_FLAGS(0), &mut pi)
+            .or_else(|_| try_spawn(LOGON_WITH_PROFILE, &mut pi));
+        if res.is_ok() {
+            if !pi.hThread.is_invalid() {
+                let _ = CloseHandle(pi.hThread);
+            }
+            if !pi.hProcess.is_invalid() {
+                let _ = CloseHandle(pi.hProcess);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Launch `UltiKey.exe` under the logged-in desktop user's standard (unelevated) token obtained
 /// from `explorer.exe` (`GetShellWindow`), preventing High-Integrity UIPI isolation and keeping
 /// the launched app completely detached from the elevated installer process.
 fn launch_unelevated(exe_path: &Path) {
-    let launched = unsafe {
-        let shell_hwnd = GetShellWindow();
-        if shell_hwnd.0.is_null() {
-            false
-        } else {
-            let mut shell_pid = 0u32;
-            GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
-            if shell_pid == 0 {
-                false
-            } else if let Ok(shell_proc) =
-                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)
-            {
-                let mut shell_tok = HANDLE::default();
-                let ok = if OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &mut shell_tok).is_ok() {
-                    let mut primary_tok = HANDLE::default();
-                    let dup_ok = DuplicateTokenEx(
-                        shell_tok,
-                        TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
-                        None,
-                        SecurityImpersonation,
-                        TokenPrimary,
-                        &mut primary_tok,
-                    )
-                    .is_ok();
-                    let spawned = if dup_ok {
-                        let app_w = to_wide_null(&exe_path.to_string_lossy());
-                        let work_dir_w = exe_path
-                            .parent()
-                            .map(|p| to_wide_null(&p.to_string_lossy()));
-                        let mut desktop_w = to_wide_null(r"winsta0\default");
-                        let si = STARTUPINFOW {
-                            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-                            lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
-                            ..Default::default()
-                        };
-                        let mut pi = PROCESS_INFORMATION::default();
-                        let try_spawn = |flags: CREATE_PROCESS_LOGON_FLAGS,
-                                         pi: &mut PROCESS_INFORMATION| {
-                            let mut cmd_w = to_wide_null(&format!("\"{}\"", exe_path.display()));
-                            CreateProcessWithTokenW(
-                                primary_tok,
-                                flags,
-                                PCWSTR(app_w.as_ptr()),
-                                Some(PWSTR(cmd_w.as_mut_ptr())),
-                                CREATE_NEW_PROCESS_GROUP,
-                                None,
-                                work_dir_w
-                                    .as_ref()
-                                    .map(|w| PCWSTR(w.as_ptr()))
-                                    .unwrap_or(PCWSTR::null()),
-                                &si,
-                                pi,
-                            )
-                        };
-                        let res = try_spawn(CREATE_PROCESS_LOGON_FLAGS(0), &mut pi)
-                            .or_else(|_| try_spawn(LOGON_WITH_PROFILE, &mut pi));
-                        if res.is_ok() {
-                            if !pi.hThread.is_invalid() {
-                                let _ = CloseHandle(pi.hThread);
-                            }
-                            if !pi.hProcess.is_invalid() {
-                                let _ = CloseHandle(pi.hProcess);
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if dup_ok {
-                        let _ = CloseHandle(primary_tok);
-                    }
-                    let _ = CloseHandle(shell_tok);
-                    spawned
-                } else {
-                    false
-                };
-                let _ = CloseHandle(shell_proc);
-                ok
-            } else {
-                false
-            }
+    let launched = if let Some(primary_tok) = duplicate_shell_primary_token() {
+        let ok = spawn_with_primary_token(primary_tok, exe_path);
+        unsafe {
+            let _ = CloseHandle(primary_tok);
         }
+        ok
+    } else {
+        false
     };
 
     if !launched {
         // Fallback through unelevated Windows Explorer shell
         let _ = Command::new("explorer.exe").arg(exe_path).spawn();
     }
+}
+
+/// Restart Windows Explorer cleanly under the standard unelevated desktop user token so
+/// `explorer.exe` immediately loads the upgraded `ultikey_tsf.dll` instead of keeping the old
+/// hot-swapped `.old.*.dll` mapped in RAM.
+fn restart_windows_explorer() {
+    let saved_tok = duplicate_shell_primary_token();
+    let _ = Command::new("taskkill.exe")
+        .args(["/F", "/IM", "explorer.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    // Wait up to 2s for Winlogon's AutoRestartShell to bring Explorer back unelevated.
+    let mut shell_ready = false;
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !unsafe { GetShellWindow() }.0.is_null() {
+            shell_ready = true;
+            break;
+        }
+    }
+
+    // If AutoRestartShell is disabled, relaunch Explorer explicitly with the saved unelevated token.
+    if !shell_ready {
+        let explorer_path = Path::new(r"C:\Windows\explorer.exe");
+        if let Some(tok) = saved_tok {
+            let _ = spawn_with_primary_token(tok, explorer_path);
+        }
+        for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !unsafe { GetShellWindow() }.0.is_null() {
+                break;
+            }
+        }
+    }
+
+    if let Some(tok) = saved_tok {
+        unsafe {
+            let _ = CloseHandle(tok);
+        }
+    }
+    // Brief settle so the fresh taskbar is ready for Shell_NotifyIconW(NIM_ADD).
+    std::thread::sleep(std::time::Duration::from_millis(400));
 }
 
 pub fn perform_install(
@@ -623,10 +675,11 @@ pub fn perform_install(
     let gui_path = install_dir.join("UltiKey.exe");
     let ctl_path = install_dir.join("ultikey-ctl.exe");
 
-    write_file_with_hotswap(&dll_x64_path, PAYLOAD_TSF_DLL_X64)?;
-    write_file_with_hotswap(&dll_x86_path, PAYLOAD_TSF_DLL_X86)?;
-    write_file_with_hotswap(&gui_path, PAYLOAD_GUI_EXE)?;
-    write_file_with_hotswap(&ctl_path, PAYLOAD_CTL_EXE)?;
+    let mut dll_hotswapped = false;
+    dll_hotswapped |= write_file_with_hotswap(&dll_x64_path, PAYLOAD_TSF_DLL_X64)?;
+    dll_hotswapped |= write_file_with_hotswap(&dll_x86_path, PAYLOAD_TSF_DLL_X86)?;
+    let _ = write_file_with_hotswap(&gui_path, PAYLOAD_GUI_EXE)?;
+    let _ = write_file_with_hotswap(&ctl_path, PAYLOAD_CTL_EXE)?;
 
     on_progress(50, "Đang cấu hình thư mục dữ liệu & phân quyền AppContainer...");
     let data_dir = PathBuf::from(DATA_DIR);
@@ -701,6 +754,12 @@ pub fn perform_install(
         set_autostart_registry(Some(&gui_path));
     } else {
         set_autostart_registry(None);
+    }
+
+    if opts.restart_explorer_on_upgrade && dll_hotswapped {
+        on_progress(95, "Đang khởi động lại Windows Explorer để nạp ngay DLL mới...");
+        restart_windows_explorer();
+        sweep_old_dlls(&install_dir);
     }
 
     if opts.launch_after {
