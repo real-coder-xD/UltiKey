@@ -44,7 +44,7 @@
   - Chuyển đổi trực tiếp file **`.txt` / `.rtf`** sang Unicode (tự giữ nguyên định dạng RTF, xử lý `\ucN`, mã CP1252 `0x80..0x9F` và tự đổi tên font `.Vn*`/`VNI-*` trong `\fonttbl` sang `Times New Roman`/`Arial`/`Courier New`).
   - Tiện ích xử lý văn bản: bỏ dấu tiếng Việt, sửa lỗi CapsLock (đảo HOA/thường), Viết Hoa Đầu Từ, IN HOA, chữ thường.
 - **Giao diện hiện đại & Khay hệ thống trực quan:**
-  - Icon khay hệ thống **V đỏ / E xanh** đồng bộ 1-1 với trạng thái `VIE` / `ENG` của Windows; nhấp chuột trái hoặc phải để chuyển nhanh `V ↔ E` êm không chớp bảng chuyển ngôn ngữ của Windows. Chạy lại `UltiKey.exe` từ Start Menu / Desktop khi cần mở bảng điều khiển.
+  - Icon khay hệ thống **V đỏ / E xanh** đồng bộ 1-1 với trạng thái `VIE` / `ENG` của Windows; nhấp chuột trái để chuyển nhanh `V ↔ E` êm không chớp bảng chuyển ngôn ngữ của Windows, nhấp chuột phải để mở menu điều khiển nhanh. Chạy lại `UltiKey.exe` từ Start Menu / Desktop hoặc chọn **Cài đặt** trong menu để mở bảng điều khiển.
   - **TSF Doctor** kiểm tra sức khỏe 6 hạng mục (DLL x64, DLL x86 WoW64, COM CLSID x64/x86, cấu hình, nhật ký lỗi) và nút **Kiểm tra cập nhật** từ GitHub Releases.
 
 ---

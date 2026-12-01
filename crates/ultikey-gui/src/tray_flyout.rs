@@ -1,5 +1,4 @@
 // Rust | crates/ultikey-gui/src/tray_flyout.rs | Modern Windows 11-style monochrome tray flyout card (SDF AA + ClearType)
-#![allow(dead_code)]
 
 use crate::clipboard;
 use std::fs;
@@ -11,7 +10,7 @@ use ultikey_core::converter::{tcvn3_to_unicode, vni_windows_to_unicode};
 use ultikey_core::{InputMethod, ToneStyle};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -315,7 +314,7 @@ pub fn toggle_or_show(
     }
 
     if need_win10_rgn {
-        let r = (20.0 * scale).round() as i32;
+        let r = (10.0 * scale).round() as i32;
         unsafe {
             let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
             if !rgn.0.is_null() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
@@ -460,8 +459,8 @@ fn ensure_flyout_window(
         return HWND::default();
     };
 
-    // Native rounded corners on Windows 11; clean region fallback on Windows 10.
-    let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    // Native small rounded corners on Windows 11; clean region fallback on Windows 10.
+    let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUNDSMALL;
     let dwm_ok = unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -472,8 +471,8 @@ fn ensure_flyout_window(
         .is_ok()
     };
     if !dwm_ok {
-        // Match the 10.0 logical px SDF rounded border cleanly on Windows 10 (ellipse = 2 * radius).
-        let r = (20.0 * scale).round() as i32;
+        // Match the 5.0 logical px SDF rounded border cleanly on Windows 10 (ellipse = 2 * radius).
+        let r = (10.0 * scale).round() as i32;
         unsafe {
             let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
             if !rgn.0.is_null() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
@@ -909,17 +908,17 @@ fn paint_flyout(hwnd: HWND) {
             // Subtle outer 1px border
             cv.round_rect(
                 RectF::new(0.5, 0.5, LOGICAL_W - 1.0, LOGICAL_H - 1.0),
-                10.0,
+                5.0,
                 None,
                 Some((Rgb(212, 212, 218), 1.0)),
             );
 
             // 1. Header: Monochrome borderless U badge + "UltiKey" + "v0.2" + (i)
             let badge = RectF::new(14.0, 13.0, 24.0, 24.0);
-            cv.round_rect(badge, 4.0, Some(Rgb(44, 46, 50)), None);
+            cv.round_rect(badge, 3.0, Some(Rgb(44, 46, 50)), None);
             cv.round_rect(
                 RectF::new(16.5, 15.5, 19.0, 19.0),
-                2.5,
+                2.0,
                 Some(Rgb(20, 22, 26)),
                 None,
             );
@@ -932,9 +931,9 @@ fn paint_flyout(hwnd: HWND) {
                 Some((text_muted, 1.15)),
             );
 
-            // 2. Status bar pill strip (TSF live indicator + Win+Space badge or Clipboard toast)
+            // 2. Status bar strip (TSF live indicator + Win+Space badge or Clipboard toast)
             let strip = RectF::new(14.0, 48.0, LOGICAL_W - 28.0, 28.0);
-            cv.round_rect(strip, 7.0, Some(surface_white), Some((border_col, 1.0)));
+            cv.round_rect(strip, 4.0, Some(surface_white), Some((border_col, 1.0)));
             let dot_col = match &toast {
                 Some((_, false)) => danger_red,
                 Some((_, true)) => ok_green,
@@ -944,12 +943,12 @@ fn paint_flyout(hwnd: HWND) {
             cv.circle(26.0, strip.cy(), 3.6, Some(dot_col), None);
             if toast.is_none() {
                 let badge_ws = RectF::new(strip.right() - 88.0, strip.y + 4.0, 82.0, 20.0);
-                cv.round_rect(badge_ws, 5.0, Some(bg_card), Some((border_col, 1.0)));
+                cv.round_rect(badge_ws, 3.0, Some(bg_card), Some((border_col, 1.0)));
             }
 
             cv.hline(14.0, LOGICAL_W - 14.0, 84.0, divider_col);
 
-            // 3. Section: KIỂU GÕ (Telex / VNI pills)
+            // 3. Section: KIỂU GÕ (Telex / Simple Telex / VNI)
             let draw_pill = |cv: &mut Canvas<'_>, r: RectF, active: bool, hovered: bool| {
                 let (fill, stroke) = if active {
                     (if hovered { active_dark_hover } else { active_dark }, None)
@@ -959,7 +958,7 @@ fn paint_flyout(hwnd: HWND) {
                         Some((border_col, 1.0)),
                     )
                 };
-                cv.round_rect(r, 14.0, Some(fill), stroke);
+                cv.round_rect(r, 4.0, Some(fill), stroke);
             };
             draw_pill(
                 &mut cv,
@@ -1004,7 +1003,7 @@ fn paint_flyout(hwnd: HWND) {
                         Some((border_col, 1.0)),
                     )
                 };
-                cv.round_rect(r, 9.0, Some(fill), stroke);
+                cv.round_rect(r, 4.0, Some(fill), stroke);
             };
             draw_tile(
                 &mut cv,
@@ -1056,7 +1055,7 @@ fn paint_flyout(hwnd: HWND) {
             ];
             for (r, id) in rows {
                 if hover == Some(id) {
-                    cv.round_rect(r, 7.0, Some(surface_hover), None);
+                    cv.round_rect(r, 4.0, Some(surface_hover), None);
                 }
             }
             icon_convert(&mut cv, 28.0, layout.act_tcvn3.cy(), text_secondary);
@@ -1068,18 +1067,18 @@ fn paint_flyout(hwnd: HWND) {
 
             // 7. Bottom 3-column dock
             if hover == Some(HitId::DockSettings) {
-                cv.round_rect(layout.dock_settings, 8.0, Some(surface_hover), None);
+                cv.round_rect(layout.dock_settings, 4.0, Some(surface_hover), None);
             }
             icon_gear(&mut cv, layout.dock_settings.cx(), layout.dock_settings.y + 15.0, text_secondary);
 
             if hover == Some(HitId::DockDoctor) {
-                cv.round_rect(layout.dock_doctor, 8.0, Some(surface_hover), None);
+                cv.round_rect(layout.dock_doctor, 4.0, Some(surface_hover), None);
             }
             icon_shield(&mut cv, layout.dock_doctor.cx(), layout.dock_doctor.y + 15.0, text_secondary);
 
             cv.round_rect(
                 layout.dock_exit,
-                8.0,
+                4.0,
                 Some(if hover == Some(HitId::DockExit) {
                     danger_bg_hover
                 } else {
