@@ -65,9 +65,10 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CS_DROPSHADOW, FindWindowW, GCL_STYLE, GetClassLongPtrW,
-    GetCursorPos, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, PostMessageW, SetClassLongPtrW,
-    WM_SETICON,
+    AllowSetForegroundWindow, CS_DROPSHADOW, FindWindowW, GCL_STYLE, GWL_STYLE, GetClassLongPtrW,
+    GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, PostMessageW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW,
+    SetWindowLongPtrW, SetWindowPos, WM_SETICON, WS_CAPTION,
 };
 use windows_core::{PCSTR, PCWSTR};
 
@@ -1032,6 +1033,21 @@ fn apply_white_light_titlebar(hwnd: HWND) {
         cyBottomHeight: -1,
     };
     unsafe {
+        // Strip WS_CAPTION (kept by winit for WM_NCCALCSIZE frameless mode) so DWM never paints
+        // ghost native white `— □ ×` caption buttons behind our translucent custom titlebar.
+        let win_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (win_style as u32 & WS_CAPTION.0) != 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, win_style & !(WS_CAPTION.0 as isize));
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
         // Add CS_DROPSHADOW so borderless windows get an outer soft drop shadow on Windows 10 too
         let cls_style = GetClassLongPtrW(hwnd, GCL_STYLE);
         if (cls_style as u32 & CS_DROPSHADOW.0) == 0 {
