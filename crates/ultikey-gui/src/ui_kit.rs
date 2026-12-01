@@ -32,27 +32,29 @@ pub struct Palette {
 impl Palette {
     pub fn light() -> Self {
         Self {
-            // Frosted translucent layers over live Windows DWM blur-behind / Acrylic backdrop
-            bg_titlebar: Color32::from_rgba_unmultiplied(255, 255, 255, 198),
-            bg_canvas: Color32::from_rgba_unmultiplied(245, 246, 249, 202),
-            bg_sidebar: Color32::from_rgba_unmultiplied(252, 252, 254, 184),
-            bg_footer: Color32::from_rgba_unmultiplied(250, 251, 253, 198),
-            bg_card: Color32::from_rgba_unmultiplied(255, 255, 255, 232),
-            bg_input: Color32::from_rgba_unmultiplied(244, 245, 248, 224),
-            bg_hover: Color32::from_rgba_unmultiplied(230, 232, 238, 210),
-            border: Color32::from_rgba_unmultiplied(206, 210, 218, 190),
-            divider: Color32::from_rgba_unmultiplied(226, 228, 234, 185),
+            // Layered frosted-glass translucency over live Windows DWM blur-behind / Acrylic:
+            // bg_card (152) over bg_canvas (178) composites to ~88% effective opacity so soft
+            // backdrop blur glows gently through every card while keeping typography razor-sharp.
+            bg_titlebar: Color32::from_rgba_unmultiplied(255, 255, 255, 184),
+            bg_canvas: Color32::from_rgba_unmultiplied(244, 246, 250, 178),
+            bg_sidebar: Color32::from_rgba_unmultiplied(252, 253, 255, 174),
+            bg_footer: Color32::from_rgba_unmultiplied(250, 251, 253, 184),
+            bg_card: Color32::from_rgba_unmultiplied(255, 255, 255, 152),
+            bg_input: Color32::from_rgba_unmultiplied(238, 241, 246, 168),
+            bg_hover: Color32::from_rgba_unmultiplied(226, 230, 238, 185),
+            border: Color32::from_rgba_unmultiplied(192, 198, 210, 180),
+            divider: Color32::from_rgba_unmultiplied(204, 210, 220, 165),
             text_primary: Color32::from_rgb(24, 24, 27),
             text_secondary: Color32::from_rgb(82, 82, 91),
             text_muted: Color32::from_rgb(113, 113, 122),
             accent: Color32::from_rgb(74, 77, 82),
-            accent_soft: Color32::from_rgba_unmultiplied(74, 77, 82, 22),
+            accent_soft: Color32::from_rgba_unmultiplied(74, 77, 82, 24),
             vi_red: Color32::from_rgb(220, 38, 38),
-            vi_red_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 22),
+            vi_red_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 24),
             en_blue: Color32::from_rgb(82, 82, 91),
             ok_green: Color32::from_rgb(22, 163, 74),
             warn_amber: Color32::from_rgb(180, 83, 9),
-            switch_off: Color32::from_rgb(212, 212, 216),
+            switch_off: Color32::from_rgb(206, 210, 218),
         }
     }
 }
@@ -706,7 +708,7 @@ pub fn nav_item(ui: &mut Ui, p: &Palette, icon: NavIcon, label: &str, active: bo
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 224),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 175),
             );
             ui.painter().rect_stroke(
                 rect,
