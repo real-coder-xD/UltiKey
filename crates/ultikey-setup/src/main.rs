@@ -345,7 +345,7 @@ fn build_ui(hwnd: HWND, hinstance: HINSTANCE) -> SetupUi {
     set_checked(chk_shortcuts, true);
     set_checked(chk_autostart, true);
     set_checked(chk_launch, true);
-    set_checked(chk_restart_explorer, already_installed);
+    set_checked(chk_restart_explorer, false);
 
     let progress = create_ctrl(
         hwnd,

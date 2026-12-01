@@ -7,8 +7,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
 use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
-    TokenPrimary,
+    DuplicateTokenEx, SecurityImpersonation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
 };
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Com::{
@@ -530,19 +530,25 @@ fn duplicate_shell_primary_token() -> Option<HANDLE> {
         let shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid).ok()?;
         let mut shell_tok = HANDLE::default();
         let mut primary_tok = HANDLE::default();
-        let dup_ok = OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &mut shell_tok).is_ok() && {
-            let ok = DuplicateTokenEx(
-                shell_tok,
-                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
-                None,
-                SecurityImpersonation,
-                TokenPrimary,
-                &mut primary_tok,
-            )
-            .is_ok();
-            let _ = CloseHandle(shell_tok);
-            ok
-        };
+        let dup_ok = OpenProcessToken(shell_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut shell_tok)
+            .is_ok()
+            && {
+                let ok = DuplicateTokenEx(
+                    shell_tok,
+                    TOKEN_QUERY
+                        | TOKEN_DUPLICATE
+                        | TOKEN_ASSIGN_PRIMARY
+                        | TOKEN_ADJUST_DEFAULT
+                        | TOKEN_ADJUST_SESSIONID,
+                    None,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &mut primary_tok,
+                )
+                .is_ok();
+                let _ = CloseHandle(shell_tok);
+                ok
+            };
         let _ = CloseHandle(shell_proc);
         if dup_ok { Some(primary_tok) } else { None }
     }
@@ -609,8 +615,12 @@ fn launch_unelevated(exe_path: &Path) {
     };
 
     if !launched {
-        // Fallback through unelevated Windows Explorer shell
-        let _ = Command::new("explorer.exe").arg(exe_path).spawn();
+        if current_shell_pid() != 0 {
+            // Fallback through running unelevated Windows Explorer shell
+            let _ = Command::new("explorer.exe").arg(exe_path).spawn();
+        } else {
+            let _ = Command::new(exe_path).spawn();
+        }
     }
 }
 
@@ -652,9 +662,20 @@ fn is_fresh_explorer_ready(old_shell_pid: u32) -> bool {
     is_fresh_explorer_pid(old_shell_pid, shell_pid, tray_pid)
 }
 
+fn wait_for_fresh_explorer(old_shell_pid: u32, max_ticks_100ms: usize) -> bool {
+    for _ in 0..max_ticks_100ms {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if is_fresh_explorer_ready(old_shell_pid) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Restart Windows Explorer cleanly under the standard unelevated desktop user token so
 /// `explorer.exe` immediately loads the upgraded `ultikey_tsf.dll` instead of keeping the old
-/// hot-swapped `.old.*.dll` mapped in RAM.
+/// hot-swapped `.old.*.dll` mapped in RAM. Always falls back to direct `explorer.exe` spawn if
+/// `CreateProcessWithTokenW` fails so the user's desktop/taskbar can never stay missing.
 fn restart_windows_explorer() {
     let old_shell_pid = current_shell_pid();
     let saved_tok = duplicate_shell_primary_token();
@@ -663,28 +684,22 @@ fn restart_windows_explorer() {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
-    // Wait up to 3s for Winlogon's AutoRestartShell to bring a NEW Explorer PID + taskbar back unelevated.
-    let mut shell_ready = false;
-    for _ in 0..30 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if is_fresh_explorer_ready(old_shell_pid) {
-            shell_ready = true;
-            break;
-        }
+    // Give Winlogon's AutoRestartShell a brief window to bring a new Explorer PID back.
+    let mut shell_ready = wait_for_fresh_explorer(old_shell_pid, 15);
+
+    let explorer_path = Path::new(r"C:\Windows\explorer.exe");
+    // Tier 1: Relaunch Explorer explicitly with the saved unelevated user token.
+    if !shell_ready
+        && let Some(tok) = saved_tok
+        && spawn_with_primary_token(tok, explorer_path)
+    {
+        shell_ready = wait_for_fresh_explorer(old_shell_pid, 25);
     }
 
-    // If AutoRestartShell is disabled, relaunch Explorer explicitly with the saved unelevated token.
+    // Tier 2 (absolute safety net): Direct spawn if seclogon/CreateProcessWithTokenW failed.
     if !shell_ready {
-        let explorer_path = Path::new(r"C:\Windows\explorer.exe");
-        if let Some(tok) = saved_tok {
-            let _ = spawn_with_primary_token(tok, explorer_path);
-        }
-        for _ in 0..35 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            if is_fresh_explorer_ready(old_shell_pid) {
-                break;
-            }
-        }
+        let _ = Command::new(explorer_path).spawn();
+        let _ = wait_for_fresh_explorer(old_shell_pid, 35);
     }
 
     if let Some(tok) = saved_tok {
