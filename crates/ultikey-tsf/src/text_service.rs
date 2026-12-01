@@ -762,6 +762,7 @@ impl UltiKeyTextService_Impl {
         let op_name = match &op {
             EditOp::UpdateComposition { .. } => "UpdateComposition",
             EditOp::CommitAndEnd { .. } => "CommitAndEnd",
+            EditOp::EndCompositionOnly => "EndCompositionOnly",
             EditOp::InsertDirect { .. } => "InsertDirect",
             EditOp::CancelComposition => "CancelComposition",
             EditOp::ReadSurroundingWord { .. } => "ReadSurroundingWord",
@@ -999,6 +1000,22 @@ impl UltiKeyTextService_Impl {
         }
         let (final_text, left_steps, _) = self.finalize_buffer_with_boundary(None, allow_macro);
         self.commit_text_cleanly(context, final_text, left_steps);
+    }
+
+    /// Cleanly commit any active word and close any lingering `ITfComposition` on focus loss
+    /// (mouse click outside an Explorer Rename box, dialog button click, or Alt+Tab to another app)
+    /// without ever overwriting an already-committed range with empty text.
+    fn finalize_context_on_blur(&self, context: &ITfContext) {
+        if self.is_composing() {
+            self.commit_if_composing(context, false);
+        }
+        if self.state.borrow().slot.borrow().composition.is_some() {
+            let _ = self.run_edit(
+                context,
+                TF_ES_SYNC | TF_ES_READWRITE,
+                EditOp::EndCompositionOnly,
+            );
+        }
     }
 
     fn toggle_per_app_language(&self, context: Option<&ITfContext>) {
@@ -1451,25 +1468,13 @@ impl ITfThreadMgrEventSink_Impl for UltiKeyTextService_Impl {
         pdimprevfocus: windows_core::Ref<'_, ITfDocumentMgr>,
     ) -> Result<()> {
         guard("ThreadMgr.OnSetFocus", || {
-            // Finalize & end any open composition on the losing focus context (e.g. clicking
-            // outside an Explorer inline Rename box or clicking a dialog button with the mouse)
-            // so the last underlined word is never orphaned or dropped on blur.
             let has_open_comp = self.is_composing()
                 || self.state.borrow().slot.borrow().composition.is_some();
             if has_open_comp
                 && let Some(prev_dim) = pdimprevfocus.as_ref()
                 && let Ok(prev_ctx) = unsafe { prev_dim.GetTop() }
             {
-                self.commit_if_composing(&prev_ctx, false);
-                if self.state.borrow().slot.borrow().composition.is_some() {
-                    let _ = self.run_edit(
-                        &prev_ctx,
-                        TF_ES_SYNC | TF_ES_READWRITE,
-                        EditOp::CommitAndEnd {
-                            final_text: String::new(),
-                        },
-                    );
-                }
+                self.finalize_context_on_blur(&prev_ctx);
             }
             let mut st = self.state.borrow_mut();
             st.engine.reset_all();
@@ -1492,6 +1497,23 @@ impl ITfKeyEventSink_Impl for UltiKeyTextService_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
         guard("KeyEvent.OnSetFocus", || {
             if !fforeground.as_bool() {
+                let prev_ctx = {
+                    let has_open = self.is_composing()
+                        || self.state.borrow().slot.borrow().composition.is_some();
+                    if has_open {
+                        self.state
+                            .borrow()
+                            .thread_mgr
+                            .as_ref()
+                            .and_then(|tm| unsafe { tm.GetFocus().ok() })
+                            .and_then(|dm| unsafe { dm.GetTop().ok() })
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ctx) = prev_ctx {
+                    self.finalize_context_on_blur(&ctx);
+                }
                 let mut st = self.state.borrow_mut();
                 st.engine.reset_all();
                 st.macro_buf.clear();

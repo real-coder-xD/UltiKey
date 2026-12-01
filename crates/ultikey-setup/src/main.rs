@@ -732,7 +732,9 @@ fn main() {
     let x = ((sx - win_w) / 2).max(40);
     let y = ((sy - win_h) / 2).max(40);
 
-    let hmod = unsafe { GetModuleHandleW(None).unwrap() };
+    let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
     let hinstance: HINSTANCE = hmod.into();
     let cls_w = to_wide_null(WINDOW_CLASS);
     let title_w = to_wide_null(WINDOW_TITLE);

@@ -21,6 +21,7 @@ pub enum EditOp {
     CommitAndEnd {
         final_text: String,
     },
+    EndCompositionOnly,
     InsertDirect {
         text: String,
     },
@@ -65,6 +66,7 @@ impl ITfEditSession_Impl for UltiKeyEditSession_Impl {
         match &self.op {
             EditOp::UpdateComposition { text } => self.do_update_composition(ec, text),
             EditOp::CommitAndEnd { final_text } => self.do_commit_and_end(ec, final_text),
+            EditOp::EndCompositionOnly => self.do_end_composition_only(ec),
             EditOp::InsertDirect { text } => self.do_insert_direct(ec, text),
             EditOp::CancelComposition => self.do_cancel_composition(ec),
             EditOp::ReadSurroundingWord { out } => self.do_read_surrounding_word(ec, out),
@@ -199,6 +201,16 @@ impl UltiKeyEditSession_Impl {
         } else if !final_text.is_empty() {
             // Fallback if host cleared/dropped the composition handle so Space/punctuation & text are never lost.
             self.do_insert_direct(ec, final_text)?;
+        }
+        Ok(())
+    }
+
+    /// Close an open composition handle without altering its already-committed text range.
+    fn do_end_composition_only(&self, ec: u32) -> Result<()> {
+        if let Some(comp) = self.slot.borrow_mut().composition.take() {
+            unsafe {
+                comp.EndComposition(ec)?;
+            }
         }
         Ok(())
     }
