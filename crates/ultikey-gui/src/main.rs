@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CS_DROPSHADOW, FindWindowW, GCL_STYLE, GWL_STYLE, GetClassLongPtrW,
     GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, PostMessageW,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW,
-    SetWindowLongPtrW, SetWindowPos, WM_SETICON, WS_CAPTION,
+    SetWindowLongPtrW, SetWindowPos, WM_SETICON, WS_CAPTION, WS_SYSMENU,
 };
 use windows_core::{PCSTR, PCWSTR};
 
@@ -1033,11 +1033,12 @@ fn apply_white_light_titlebar(hwnd: HWND) {
         cyBottomHeight: -1,
     };
     unsafe {
-        // Strip WS_CAPTION (kept by winit for WM_NCCALCSIZE frameless mode) so DWM never paints
-        // ghost native white `— □ ×` caption buttons behind our translucent custom titlebar.
+        // Strip WS_CAPTION | WS_SYSMENU (kept by winit for WM_NCCALCSIZE frameless mode) so DWM
+        // never paints ghost native white `— □ ×` caption buttons behind our translucent titlebar.
+        let strip_mask = WS_CAPTION.0 | WS_SYSMENU.0;
         let win_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        if (win_style as u32 & WS_CAPTION.0) != 0 {
-            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, win_style & !(WS_CAPTION.0 as isize));
+        if (win_style as u32 & strip_mask) != 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, win_style & !(strip_mask as isize));
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -1310,5 +1311,57 @@ mod tests {
             auto_legacy_to_unicode(&decoded),
             (LegacyEncoding::Tcvn3, "Tiếng Việt Đẹp “OK”".to_string())
         );
+    }
+
+    #[test]
+    fn frameless_glass_chrome_eliminates_dwm_caption_buttons() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DwmGetWindowAttribute};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+
+        let cls = to_wide_null("STATIC");
+        let title = to_wide_null("UltiKeyCaptionBoundsTest");
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("must create test window");
+
+            apply_white_light_titlebar(hwnd);
+
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            assert_eq!(style & WS_CAPTION.0, 0, "WS_CAPTION must be stripped");
+            assert_eq!(style & WS_SYSMENU.0, 0, "WS_SYSMENU must be stripped");
+
+            let mut rc = RECT::default();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_BUTTON_BOUNDS,
+                (&mut rc as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+            {
+                assert_eq!(
+                    rc.right - rc.left,
+                    0,
+                    "DWM must report zero-width caption buttons (no ghost — □ ×), got {rc:?}"
+                );
+            }
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
