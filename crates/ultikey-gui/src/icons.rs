@@ -196,9 +196,10 @@ fn render_glyph_alpha_mask(size: usize, glyph: &str) -> Vec<f32> {
     mask
 }
 
-/// Composite a clean modern Windows 11-style rounded badge (4x4 SDF, 1px breathing margin)
-/// with 2x grayscale-antialiased Segoe UI Bold typography into straight-alpha RGBA bytes.
-fn render_badge_rgba(size: usize, glyph: &str, pal: BadgePalette) -> Vec<u8> {
+/// Composite a clean badge (`1px` breathing margin at `16px`) with native TrueType-hinted
+/// grayscale `Segoe UI` Bold typography into straight-alpha RGBA bytes.
+/// When `rounded` is `false`, renders a razor-sharp square matching Windows 10 tray geometry.
+fn render_badge_rgba(size: usize, glyph: &str, pal: BadgePalette, rounded: bool) -> Vec<u8> {
     let s = size as f32;
     // Proper 1px optical breathing margin at 16px (14x14 badge) matching native Windows taskbar icons
     let pad = (s / 16.0).round().clamp(1.0, 4.0);
@@ -210,8 +211,11 @@ fn render_badge_rgba(size: usize, glyph: &str, pal: BadgePalette) -> Vec<u8> {
     let oh = oy1 - oy0;
     let cx = s * 0.5;
     let cy = s * 0.5;
-    // Smooth modern rounded corners (~24% of badge width -> 3.4px at 14px badge)
-    let radius = (ow * 0.24).clamp(3.0, 15.0);
+    let radius = if rounded {
+        (ow * 0.22).clamp(3.0, 14.0)
+    } else {
+        0.0
+    };
 
     let glyph_mask = render_glyph_alpha_mask(size, glyph);
 
@@ -350,13 +354,13 @@ const PALETTE_EN: BadgePalette = BadgePalette {
 };
 
 fn render_brand_icon(size: i32) -> Option<(HICON, Vec<u8>)> {
-    let rgba = render_badge_rgba(size.max(1) as usize, "U", PALETTE_BRAND_U);
+    let rgba = render_badge_rgba(size.max(1) as usize, "U", PALETTE_BRAND_U, true);
     let hicon = rgba_to_hicon(size, &rgba)?;
     Some((hicon, rgba))
 }
 
-/// Render a clean, crisp Windows 11-style `V` (red) / `E` (blue) system tray `HICON`
-/// with smooth 32-bit alpha corners and native TrueType-hinted grayscale `Segoe UI` Bold typography.
+/// Render a sharp, clean square `V` (red) / `E` (blue) system tray `HICON` with 1px breathing
+/// margin and native TrueType-hinted grayscale `Segoe UI` Bold typography (zero corner blur).
 /// Caller owns the returned `HICON` and must free it with `DestroyIcon` on exit.
 pub fn render_ve_tray_icon(vietnamese: bool) -> Option<HICON> {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
@@ -365,7 +369,7 @@ pub fn render_ve_tray_icon(vietnamese: bool) -> Option<HICON> {
     } else {
         ("E", PALETTE_EN)
     };
-    let rgba = render_badge_rgba(size as usize, glyph, pal);
+    let rgba = render_badge_rgba(size as usize, glyph, pal, false);
     rgba_to_hicon(size, &rgba)
 }
 
@@ -435,8 +439,8 @@ mod tests {
         assert_ne!(vi.0, en.0);
 
         for sz in [16usize, 20, 24, 32] {
-            let v_rgba = render_badge_rgba(sz, "V", PALETTE_VI);
-            let e_rgba = render_badge_rgba(sz, "E", PALETTE_EN);
+            let v_rgba = render_badge_rgba(sz, "V", PALETTE_VI, false);
+            let e_rgba = render_badge_rgba(sz, "E", PALETTE_EN, false);
             let v_bright = v_rgba
                 .as_chunks::<4>()
                 .0
