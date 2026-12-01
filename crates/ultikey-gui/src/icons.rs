@@ -198,8 +198,8 @@ fn render_glyph_alpha_mask(size: usize, glyph: &str) -> Vec<f32> {
 
 /// Composite a clean badge (`1px` breathing margin at `16px`) with native TrueType-hinted
 /// grayscale `Segoe UI` Bold typography into straight-alpha RGBA bytes.
-/// When `rounded` is `false`, renders a razor-sharp square matching Windows 10 tray geometry.
-fn render_badge_rgba(size: usize, glyph: &str, pal: BadgePalette, rounded: bool) -> Vec<u8> {
+/// `corner_ratio` sets subtle rounding relative to badge width (`0.0` = sharp square, `0.15` = subtle 2.1px at 16px).
+fn render_badge_rgba(size: usize, glyph: &str, pal: BadgePalette, corner_ratio: f32) -> Vec<u8> {
     let s = size as f32;
     // Proper 1px optical breathing margin at 16px (14x14 badge) matching native Windows taskbar icons
     let pad = (s / 16.0).round().clamp(1.0, 4.0);
@@ -211,8 +211,8 @@ fn render_badge_rgba(size: usize, glyph: &str, pal: BadgePalette, rounded: bool)
     let oh = oy1 - oy0;
     let cx = s * 0.5;
     let cy = s * 0.5;
-    let radius = if rounded {
-        (ow * 0.22).clamp(3.0, 14.0)
+    let radius = if corner_ratio > 0.0 {
+        (ow * corner_ratio).clamp(2.0, 10.0)
     } else {
         0.0
     };
@@ -354,13 +354,13 @@ const PALETTE_EN: BadgePalette = BadgePalette {
 };
 
 fn render_brand_icon(size: i32) -> Option<(HICON, Vec<u8>)> {
-    let rgba = render_badge_rgba(size.max(1) as usize, "U", PALETTE_BRAND_U, true);
+    let rgba = render_badge_rgba(size.max(1) as usize, "U", PALETTE_BRAND_U, 0.16);
     let hicon = rgba_to_hicon(size, &rgba)?;
     Some((hicon, rgba))
 }
 
-/// Render a sharp, clean square `V` (red) / `E` (blue) system tray `HICON` with 1px breathing
-/// margin and native TrueType-hinted grayscale `Segoe UI` Bold typography (zero corner blur).
+/// Render a crisp subtly-rounded `V` (red) / `E` (blue) system tray `HICON` with 1px breathing
+/// margin and native TrueType-hinted grayscale `Segoe UI` Bold typography.
 /// Caller owns the returned `HICON` and must free it with `DestroyIcon` on exit.
 pub fn render_ve_tray_icon(vietnamese: bool) -> Option<HICON> {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
@@ -369,7 +369,7 @@ pub fn render_ve_tray_icon(vietnamese: bool) -> Option<HICON> {
     } else {
         ("E", PALETTE_EN)
     };
-    let rgba = render_badge_rgba(size as usize, glyph, pal, false);
+    let rgba = render_badge_rgba(size as usize, glyph, pal, 0.15);
     rgba_to_hicon(size, &rgba)
 }
 
@@ -439,8 +439,8 @@ mod tests {
         assert_ne!(vi.0, en.0);
 
         for sz in [16usize, 20, 24, 32] {
-            let v_rgba = render_badge_rgba(sz, "V", PALETTE_VI, false);
-            let e_rgba = render_badge_rgba(sz, "E", PALETTE_EN, false);
+            let v_rgba = render_badge_rgba(sz, "V", PALETTE_VI, 0.15);
+            let e_rgba = render_badge_rgba(sz, "E", PALETTE_EN, 0.15);
             let v_bright = v_rgba
                 .as_chunks::<4>()
                 .0
