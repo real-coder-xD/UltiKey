@@ -2,13 +2,15 @@
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Response, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Shadow, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub bg_titlebar: Color32,
     pub bg_canvas: Color32,
     pub bg_sidebar: Color32,
+    pub bg_footer: Color32,
     pub bg_card: Color32,
     pub bg_input: Color32,
     pub bg_hover: Color32,
@@ -30,20 +32,23 @@ pub struct Palette {
 impl Palette {
     pub fn light() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(246, 246, 247),
-            bg_sidebar: Color32::from_rgb(255, 255, 255),
-            bg_card: Color32::from_rgb(255, 255, 255),
-            bg_input: Color32::from_rgb(245, 245, 247),
-            bg_hover: Color32::from_rgb(236, 236, 239),
-            border: Color32::from_rgb(228, 228, 231),
-            divider: Color32::from_rgb(240, 240, 242),
+            // Frosted translucent layers over live Windows DWM blur-behind / Acrylic backdrop
+            bg_titlebar: Color32::from_rgba_unmultiplied(255, 255, 255, 198),
+            bg_canvas: Color32::from_rgba_unmultiplied(245, 246, 249, 202),
+            bg_sidebar: Color32::from_rgba_unmultiplied(252, 252, 254, 184),
+            bg_footer: Color32::from_rgba_unmultiplied(250, 251, 253, 198),
+            bg_card: Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+            bg_input: Color32::from_rgba_unmultiplied(244, 245, 248, 224),
+            bg_hover: Color32::from_rgba_unmultiplied(230, 232, 238, 210),
+            border: Color32::from_rgba_unmultiplied(206, 210, 218, 190),
+            divider: Color32::from_rgba_unmultiplied(226, 228, 234, 185),
             text_primary: Color32::from_rgb(24, 24, 27),
             text_secondary: Color32::from_rgb(82, 82, 91),
             text_muted: Color32::from_rgb(113, 113, 122),
             accent: Color32::from_rgb(74, 77, 82),
             accent_soft: Color32::from_rgba_unmultiplied(74, 77, 82, 22),
             vi_red: Color32::from_rgb(220, 38, 38),
-            vi_red_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 20),
+            vi_red_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 22),
             en_blue: Color32::from_rgb(82, 82, 91),
             ok_green: Color32::from_rgb(22, 163, 74),
             warn_amber: Color32::from_rgb(180, 83, 9),
@@ -81,6 +86,19 @@ pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
 
+    visuals.popup_shadow = Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_black_alpha(28),
+    };
+    visuals.window_shadow = Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(32),
+    };
+
     ctx.set_visuals(visuals);
 }
 
@@ -105,6 +123,12 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, p: &Palette) -> Response {
 
         let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
         let center = pos2(knob_x, rect.center().y);
+        // Subtle soft shadow underneath the toggle knob
+        ui.painter().circle_filled(
+            pos2(center.x, center.y + 1.0),
+            radius - 2.6,
+            Color32::from_black_alpha(38),
+        );
         ui.painter().circle_filled(center, radius - 3.0, Color32::WHITE);
     }
 
@@ -115,7 +139,7 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
 }
 
-/// Rounded elevated card container with clean title and 1px hairline border.
+/// Rounded elevated frosted card container with soft ambient drop shadow and 1px hairline border.
 pub fn section_card(ui: &mut Ui, p: &Palette, title: Option<&str>, add_contents: impl FnOnce(&mut Ui)) {
     if let Some(t) = title {
         ui.add_space(4.0);
@@ -132,6 +156,12 @@ pub fn section_card(ui: &mut Ui, p: &Palette, title: Option<&str>, add_contents:
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(5))
+        .shadow(Shadow {
+            offset: [0, 3],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(18),
+        })
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -340,6 +370,16 @@ pub fn icon_action_button(
             }
         };
 
+        if matches!(tone, ButtonTone::Primary | ButtonTone::Secondary) {
+            let btn_shadow = Shadow {
+                offset: [0, 1],
+                blur: if matches!(tone, ButtonTone::Primary) { 6 } else { 4 },
+                spread: 0,
+                color: Color32::from_black_alpha(if matches!(tone, ButtonTone::Primary) { 28 } else { 14 }),
+            };
+            ui.painter()
+                .add(btn_shadow.as_shape(rect, CornerRadius::same(4)));
+        }
         ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
         if stroke != Stroke::NONE {
             ui.painter()
@@ -416,8 +456,8 @@ pub fn custom_white_titlebar(ui: &mut Ui, ctx: &egui::Context, p: &Palette, titl
         pos2((full_rect.right() - right_controls_w).max(full_rect.left()), full_rect.bottom()),
     );
 
-    // Paint pure white background + bottom hairline divider
-    ui.painter().rect_filled(full_rect, 0.0, Color32::WHITE);
+    // Paint translucent frosted titlebar background + bottom hairline divider
+    ui.painter().rect_filled(full_rect, 0.0, p.bg_titlebar);
     ui.painter().line_segment(
         [
             pos2(full_rect.left(), full_rect.bottom() - 0.5),
@@ -654,14 +694,29 @@ pub fn nav_item(ui: &mut Ui, p: &Palette, icon: NavIcon, label: &str, active: bo
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
-        let bg = if active {
-            p.accent_soft
+        if active {
+            let nav_shadow = Shadow {
+                offset: [0, 1],
+                blur: 6,
+                spread: 0,
+                color: Color32::from_black_alpha(16),
+            };
+            ui.painter()
+                .add(nav_shadow.as_shape(rect, CornerRadius::same(4)));
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 224),
+            );
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, p.border),
+                StrokeKind::Inside,
+            );
         } else if resp.hovered() {
-            p.bg_hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+            ui.painter().rect_filled(rect, CornerRadius::same(4), p.bg_hover);
+        }
 
         if active {
             let bar = Rect::from_min_size(
@@ -706,6 +761,16 @@ pub fn app_preset_chip(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> R
             p.bg_input
         };
         let stroke_col = if active || resp.hovered() { p.accent } else { p.border };
+        if active {
+            let chip_shadow = Shadow {
+                offset: [0, 1],
+                blur: 5,
+                spread: 0,
+                color: Color32::from_black_alpha(16),
+            };
+            ui.painter()
+                .add(chip_shadow.as_shape(rect, CornerRadius::same(4)));
+        }
         ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
         ui.painter().rect_stroke(
             rect,

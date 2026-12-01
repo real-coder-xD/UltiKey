@@ -51,19 +51,25 @@ use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMNCRP_ENABLED,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_NCRENDERING_POLICY,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmExtendFrameIntoClientArea,
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GetCursorPos, GetWindowThreadProcessId, ICON_BIG,
-    ICON_SMALL, PostMessageW, WM_SETICON,
+    AllowSetForegroundWindow, CS_DROPSHADOW, FindWindowW, GCL_STYLE, GetClassLongPtrW,
+    GetCursorPos, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, PostMessageW, SetClassLongPtrW,
+    WM_SETICON,
 };
-use windows_core::PCWSTR;
+use windows_core::{PCSTR, PCWSTR};
 
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\UltiKeyModernControlPanelMutex";
 const MAIN_WINDOW_W: f32 = 960.0;
@@ -574,9 +580,15 @@ impl UltiKeyApp {
             InputMethod::Vni => "VNI",
         };
         egui::Frame::new()
-            .fill(p.accent_soft)
-            .stroke(Stroke::new(1.0_f32, p.accent.linear_multiply(0.45)))
+            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 212))
+            .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(CornerRadius::same(5))
+            .shadow(egui::Shadow {
+                offset: [0, 2],
+                blur: 8,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(15),
+            })
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -698,6 +710,11 @@ impl UltiKeyApp {
 }
 
 impl eframe::App for UltiKeyApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Preserve full per-pixel alpha in the swapchain so Windows DWM blur-behind / Acrylic shines through
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.titlebar_styled {
             let title_w = to_wide_null(GUI_WINDOW_TITLE);
@@ -755,12 +772,12 @@ impl eframe::App for UltiKeyApp {
         let p = Palette::light();
         apply_visuals(ctx, &p);
 
-        // Custom pure-white Light title bar (works identically on Windows 10 & Windows 11,
+        // Custom frosted-glass Light title bar (works identically on Windows 10 & Windows 11,
         // completely immune to Windows Accent Color / Dark Mode title bar override).
         egui::TopBottomPanel::top("ultikey_custom_titlebar")
             .exact_height(34.0)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(egui::Color32::WHITE))
+            .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 if custom_white_titlebar(ui, ctx, &p, GUI_WINDOW_TITLE) {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -856,7 +873,7 @@ impl eframe::App for UltiKeyApp {
             .show_separator_line(true)
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg_sidebar)
+                    .fill(p.bg_footer)
                     .inner_margin(Margin::symmetric(16, 6)),
             )
             .show(ctx, |ui| {
@@ -953,19 +970,95 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Lock Windows 11 DWM title bar to crisp pure-white Light theme (`#FFFFFF`) with dark text,
-/// regardless of Windows Dark Mode or focus state.
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut std::ffi::c_void,
+    cb_data: usize,
+}
+
+/// Enable native Windows 10 real-time DWM Gaussian backdrop blur (`ACCENT_ENABLE_BLURBEHIND`)
+/// via `user32.dll!SetWindowCompositionAttribute` (zero drag lag on Windows 10 1803–22H2).
+fn enable_win10_blur_behind(hwnd: HWND) -> bool {
+    type SetWcaFn =
+        unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    let user32_w = to_wide_null("user32.dll");
+    unsafe {
+        let Ok(hmod) = GetModuleHandleW(PCWSTR(user32_w.as_ptr())) else {
+            return false;
+        };
+        let Some(proc) = GetProcAddress(hmod, PCSTR(c"SetWindowCompositionAttribute".as_ptr().cast()))
+        else {
+            return false;
+        };
+        let set_wca: SetWcaFn = std::mem::transmute(proc);
+        let mut accent = AccentPolicy {
+            accent_state: 3, // ACCENT_ENABLE_BLURBEHIND (smooth frosted blur, zero Win10 drag stutter)
+            accent_flags: 2,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: 19, // WCA_ACCENT_POLICY
+            pv_data: (&mut accent as *mut AccentPolicy).cast(),
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        set_wca(hwnd, &mut data) != 0
+    }
+}
+
+/// Lock Light chrome, enable real-time frosted backdrop blur (Win11 Acrylic / Win10 BlurBehind),
+/// and enable native outer DWM + class drop shadow on our borderless window.
 fn apply_white_light_titlebar(hwnd: HWND) {
     let dark_mode: i32 = 0;
     let caption_white = COLORREF(0x00FF_FFFF); // RGB(255, 255, 255)
     let text_slate = COLORREF(0x002A_170F); // RGB(15, 23, 42)
     let border_hairline = COLORREF(0x00F0_E8E2); // RGB(226, 232, 240)
+    let nc_policy: u32 = DWMNCRP_ENABLED.0 as u32;
+    let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUNDSMALL;
+    let backdrop_acrylic: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
+    let sheet_of_glass = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
     unsafe {
+        // Add CS_DROPSHADOW so borderless windows get an outer soft drop shadow on Windows 10 too
+        let cls_style = GetClassLongPtrW(hwnd, GCL_STYLE);
+        if (cls_style as u32 & CS_DROPSHADOW.0) == 0 {
+            let _ = SetClassLongPtrW(
+                hwnd,
+                GCL_STYLE,
+                (cls_style | CS_DROPSHADOW.0 as usize) as isize,
+            );
+        }
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&nc_policy as *const u32).cast(),
+            std::mem::size_of_val(&nc_policy) as u32,
+        );
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &sheet_of_glass);
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark_mode as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of_val(&corner_pref) as u32,
         );
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -985,6 +1078,18 @@ fn apply_white_light_titlebar(hwnd: HWND) {
             (&border_hairline as *const COLORREF).cast(),
             std::mem::size_of::<COLORREF>() as u32,
         );
+
+        // Windows 11 22H2+ native Acrylic backdrop; fall back to Windows 10 DWM BlurBehind
+        let win11_backdrop_ok = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&backdrop_acrylic as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+            std::mem::size_of_val(&backdrop_acrylic) as u32,
+        )
+        .is_ok();
+        if !win11_backdrop_ok {
+            let _ = enable_win10_blur_behind(hwnd);
+        }
     }
     // Bind the embedded multi-res PE #1 "U" icon asynchronously via PostMessageW
     // (avoids synchronous SendMessageW re-entry into winit's WndProc during eframe::update).
@@ -1083,6 +1188,7 @@ fn main() {
     let mut viewport = ViewportBuilder::default()
         .with_title(GUI_WINDOW_TITLE)
         .with_decorations(false)
+        .with_transparent(true)
         .with_inner_size([MAIN_WINDOW_W, MAIN_WINDOW_H])
         .with_min_inner_size([800.0, 470.0])
         .with_resizable(true);
