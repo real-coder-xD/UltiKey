@@ -474,8 +474,13 @@ fn replace_legacy_rtf_fonttbl(fonttbl: &str) -> String {
 
     while i < bytes.len() {
         let rest = &fonttbl[i..];
-        let is_legacy = (rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(".vn"))
-            || (rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("vni-"));
+        let rest_bytes = rest.as_bytes();
+        let is_legacy = rest_bytes
+            .get(..3)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b".vn"))
+            || rest_bytes
+                .get(..4)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"vni-"));
         if is_legacy {
             let mut end = i;
             while end < bytes.len() && !matches!(bytes[end], b';' | b'}' | b'{' | b'\\') {
@@ -672,7 +677,7 @@ fn tokenize_rtf(rtf: &str) -> Vec<RtfToken> {
                     // Ignorable destination (`\*`)
                     skip_depth = Some(depth);
                 }
-                i += 1;
+                i += rtf[i..].chars().next().map_or(1, char::len_utf8);
             }
             let raw_tok = &rtf[start..i];
             if entered_fonttbl || fonttbl_depth.is_some() {
@@ -1272,5 +1277,18 @@ mod tests {
         assert_eq!(tcvn3_to_unicode(&unicode_to_tcvn3(&all_lo)), all_lo);
         assert_eq!(vni_windows_to_unicode(&unicode_to_vni_windows(&all_lo)), all_lo);
         assert_eq!(vni_windows_to_unicode(&unicode_to_vni_windows(&all_hi)), all_hi);
+    }
+
+    #[test]
+    fn rtf_converter_handles_non_ascii_fonttbl_and_utf8_control_symbols_without_panicking() {
+        // Non-ASCII UTF-8 font names straddling byte indices 3 & 4 + backslash before multi-byte UTF-8
+        let rtf = "{\\rtf1{\\fonttbl{\\f0 Cỡ chữ;}{\\f1 ＭＳ 明朝;}{\\f2 .VnTime;}}Ti\\'d5ng Vi\\'d6t \\ế}";
+        let (enc, out) = convert_rtf_to_unicode(rtf);
+        assert_eq!(enc, LegacyEncoding::Tcvn3);
+        assert!(out.contains("Cỡ chữ;"));
+        assert!(out.contains("ＭＳ 明朝;"));
+        assert!(out.contains("Times New Roman;"));
+        assert!(!out.contains(".VnTime"));
+        assert!(out.contains("\\ế"));
     }
 }
