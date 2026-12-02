@@ -23,6 +23,7 @@ fn print_help() {
     println!("  ultikey-ctl hotkeys <on|off>            Bat/tat phim tat toan cuc (Ctrl+Shift+F6..F9)");
     println!("  ultikey-ctl apphotkey <altz|ctrlaltz|ctrlshiftz|off>  Doi phim bat/tat V/E theo App");
     println!("  ultikey-ctl esc <on|off>                Bat/tat phim Esc hoan tac tu ve ASCII goc");
+    println!("  ultikey-ctl underline <on|off>          Bat/tat net gach chan duoi tu dang go");
     println!("  ultikey-ctl toggle                      Bat/tat bo go mac dinh");
     println!("  ultikey-ctl debug <on|off>              Bat/tat ghi Debug Log chi tiet");
     println!("  ultikey-ctl logs [N]                    Xem N dong cuoi trong ultikey.log (mac dinh 40)");
@@ -68,6 +69,7 @@ fn main() {
                 cfg.app_toggle_hotkey.label()
             );
             println!("  Esc hoan tac goc : {}", cfg.esc_restore_raw);
+            println!("  Gach chan dang go: {}", cfg.composition_underline);
             println!(
                 "  Bang go tat      : {} macros (bat={}, dau cau={})",
                 cfg.macros.len(),
@@ -139,6 +141,19 @@ fn main() {
                 println!("Da TAT phim Esc hoan tac tu goc.");
             }
             _ => eprintln!("Dung: ultikey-ctl esc <on|off>"),
+        },
+        "underline" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("on") | Some("1") | Some("true") => {
+                cfg.composition_underline = true;
+                dirty = true;
+                println!("Da BAT gach chan tu dang go.");
+            }
+            Some("off") | Some("0") | Some("false") => {
+                cfg.composition_underline = false;
+                dirty = true;
+                println!("Da TAT gach chan tu dang go (go tron khong gach chan).");
+            }
+            _ => eprintln!("Dung: ultikey-ctl underline <on|off>"),
         },
         "debug" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("on") | Some("1") | Some("true") => {

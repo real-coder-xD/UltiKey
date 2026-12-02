@@ -161,6 +161,24 @@ impl UltiKeyApp {
             setting_row(
                 ui,
                 p,
+                "Gạch chân từ đang gõ",
+                "Hiển thị nét gạch chân dưới từ đang bỏ dấu (tắt để gõ trơn không gạch chân)",
+                |ui| {
+                    if toggle_switch(ui, &mut self.cfg.composition_underline, p).changed() {
+                        self.save_config(if self.cfg.composition_underline {
+                            "Đã bật gạch chân từ đang gõ"
+                        } else {
+                            "Đã tắt gạch chân từ đang gõ (gõ trơn)"
+                        });
+                    }
+                },
+            );
+
+            card_divider(ui, p);
+
+            setting_row(
+                ui,
+                p,
                 "Phím Esc hoàn tác từ đang gõ về ASCII gốc",
                 "Ví dụ: đang gõ 'việt', nhấn Esc trả ngay về 'vieetj' (không ảnh hưởng khi từ không có dấu)",
                 |ui| {

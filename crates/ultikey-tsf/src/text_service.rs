@@ -551,7 +551,7 @@ impl Default for ServiceState {
             client_id: 0,
             thread_mgr_sink_cookie: TF_INVALID_COOKIE,
             active_preserved_key: None,
-            slot: Rc::new(RefCell::new(CompositionSlot { composition: None })),
+            slot: Rc::new(RefCell::new(CompositionSlot::new())),
             app_cfg,
             cfg_path,
             cfg_mtime,
@@ -1038,12 +1038,14 @@ impl UltiKeyTextService_Impl {
                 st.engine.config.enabled = false;
                 st.engine.reset_all();
                 st.macro_buf.clear();
+                st.slot.borrow_mut().clear();
                 return;
             }
             let next_enabled = !st.engine.config.enabled;
             st.engine.config.enabled = next_enabled;
             st.engine.reset_all();
             st.macro_buf.clear();
+            st.slot.borrow_mut().clear();
             if st.app_cfg.remember_app_state {
                 st.remembered_enabled = Some(next_enabled);
                 if let Some(exe) = st.host_exe.clone() {
@@ -1150,11 +1152,25 @@ impl UltiKeyTextService_Impl {
                         EditOp::CancelComposition,
                     );
                 } else {
+                    let underline = self.state.borrow().app_cfg.composition_underline;
+                    let stale = Rc::new(RefCell::new(false));
                     let _ = self.run_edit(
                         context,
                         TF_ES_SYNC | TF_ES_READWRITE,
-                        EditOp::UpdateComposition { text: next_text },
+                        EditOp::UpdateComposition {
+                            text: next_text,
+                            underline,
+                            stale: stale.clone(),
+                        },
                     );
+                    if *stale.borrow() {
+                        // Caret moved away in no-underline mode: drop stale buffer and pass Backspace through
+                        let mut st = self.state.borrow_mut();
+                        st.engine.reset_all();
+                        st.macro_buf.clear();
+                        st.slot.borrow_mut().clear();
+                        return false;
+                    }
                 }
                 return true;
             }
@@ -1220,6 +1236,7 @@ impl UltiKeyTextService_Impl {
                         st.engine.hydrate_and_push(&word, ch).map(|o| o.text)
                     };
                     if let Some(new_text) = rehydrated {
+                        let underline = self.state.borrow().app_cfg.composition_underline;
                         let applied = Rc::new(RefCell::new(false));
                         let _ = self.run_edit(
                             context,
@@ -1227,6 +1244,7 @@ impl UltiKeyTextService_Impl {
                             EditOp::ReplacePrevAndStartComposition {
                                 replace_utf16_len: word.encode_utf16().count() as i32,
                                 text: new_text,
+                                underline,
                                 applied: applied.clone(),
                             },
                         );
@@ -1234,16 +1252,19 @@ impl UltiKeyTextService_Impl {
                             return true;
                         }
                         // Host edit control refused ShiftStart -> reset and fall through cleanly
-                        self.state.borrow_mut().engine.reset();
+                        let mut st = self.state.borrow_mut();
+                        st.engine.reset();
+                        st.slot.borrow_mut().clear();
                     }
                 }
             }
 
             if self.is_word_key(ch) {
                 let was_composing = self.is_composing();
-                let rendered = {
+                let (rendered, underline) = {
                     let mut st = self.state.borrow_mut();
-                    if !st.macro_buf.is_empty()
+                    let ul = st.app_cfg.composition_underline;
+                    let text = if !st.macro_buf.is_empty()
                         || (st.engine.is_empty()
                             && st.app_cfg.has_macro_prefix(ch)
                             && (ch == ';' || !st.engine.is_code_passthrough()))
@@ -1252,23 +1273,66 @@ impl UltiKeyTextService_Impl {
                         st.macro_buf.clone()
                     } else {
                         st.engine.push_char(ch).text
-                    }
+                    };
+                    (text, ul)
                 };
                 if !was_composing {
                     clear_focused_win32_edit_selection();
                 }
+                let stale = Rc::new(RefCell::new(false));
                 if self
                     .run_edit(
                         context,
                         TF_ES_SYNC | TF_ES_READWRITE,
-                        EditOp::UpdateComposition { text: rendered },
+                        EditOp::UpdateComposition {
+                            text: rendered,
+                            underline,
+                            stale: stale.clone(),
+                        },
                     )
                     .is_err()
                 {
                     let mut st = self.state.borrow_mut();
                     st.engine.reset();
                     st.macro_buf.clear();
+                    st.slot.borrow_mut().clear();
                     return false;
+                }
+                if *stale.borrow() {
+                    // Caret moved mid-word in no-underline mode (e.g. mouse click inside same control):
+                    // reset stale word buffer and immediately start fresh with `ch` at the new caret.
+                    let fresh_rendered = {
+                        let mut st = self.state.borrow_mut();
+                        st.engine.reset_all();
+                        st.macro_buf.clear();
+                        st.slot.borrow_mut().clear();
+                        if st.app_cfg.has_macro_prefix(ch) {
+                            st.macro_buf.push(ch);
+                            st.macro_buf.clone()
+                        } else {
+                            st.engine.push_char(ch).text
+                        }
+                    };
+                    clear_focused_win32_edit_selection();
+                    let stale2 = Rc::new(RefCell::new(false));
+                    if self
+                        .run_edit(
+                            context,
+                            TF_ES_SYNC | TF_ES_READWRITE,
+                            EditOp::UpdateComposition {
+                                text: fresh_rendered,
+                                underline,
+                                stale: stale2,
+                            },
+                        )
+                        .is_err()
+                    {
+                        let mut st = self.state.borrow_mut();
+                        st.engine.reset();
+                        st.macro_buf.clear();
+                        st.slot.borrow_mut().clear();
+                        return false;
+                    }
                 }
                 return true;
             }
@@ -1362,7 +1426,7 @@ impl UltiKeyTextService_Impl {
             let mut st = self.state.borrow_mut();
             st.engine.reset_all();
             st.macro_buf.clear();
-            st.slot.borrow_mut().composition = None;
+            st.slot.borrow_mut().clear();
             let tm = st.thread_mgr.take();
             let tid = st.client_id;
             let cookie = st.thread_mgr_sink_cookie;
@@ -1479,7 +1543,7 @@ impl ITfThreadMgrEventSink_Impl for UltiKeyTextService_Impl {
             let mut st = self.state.borrow_mut();
             st.engine.reset_all();
             st.macro_buf.clear();
-            st.slot.borrow_mut().composition = None;
+            st.slot.borrow_mut().clear();
             Ok(())
         })
     }
@@ -1517,7 +1581,7 @@ impl ITfKeyEventSink_Impl for UltiKeyTextService_Impl {
                 let mut st = self.state.borrow_mut();
                 st.engine.reset_all();
                 st.macro_buf.clear();
-                st.slot.borrow_mut().composition = None;
+                st.slot.borrow_mut().clear();
             } else {
                 // Force immediate refresh on Alt+Tab focus gain so per-app memory / config edits apply immediately.
                 if let Some(past) = Instant::now().checked_sub(Duration::from_secs(1)) {
@@ -1626,7 +1690,7 @@ impl ITfCompositionSink_Impl for UltiKeyTextService_Impl {
     ) -> Result<()> {
         guard("OnCompositionTerminated", || {
             let mut st = self.state.borrow_mut();
-            st.slot.borrow_mut().composition = None;
+            st.slot.borrow_mut().clear();
             st.engine.reset_all();
             st.macro_buf.clear();
             Ok(())

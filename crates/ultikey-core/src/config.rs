@@ -74,6 +74,10 @@ pub struct AppConfig {
     /// When true, pressing `Esc` during a transformed Vietnamese composition restores the exact raw ASCII keystrokes.
     #[serde(default = "default_true")]
     pub esc_restore_raw: bool,
+    /// When true, keeps an active TSF composition (underlined word) while typing a syllable.
+    /// When false, commits each keystroke atomically via minimal UTF-16 diff replacement (zero underline).
+    #[serde(default = "default_true")]
+    pub composition_underline: bool,
     /// Optional GitHub `owner/repo` slug for checking Releases updates in GUI (e.g. `"myuser/UltiKey"`).
     #[serde(default)]
     pub update_repo: String,
@@ -135,6 +139,7 @@ impl Default for AppConfig {
             remember_app_state: true,
             app_toggle_hotkey: AppToggleHotkey::AltZ,
             esc_restore_raw: true,
+            composition_underline: true,
             update_repo: String::new(),
             custom_ignore_words: Vec::new(),
             debug_log: false,
@@ -812,5 +817,24 @@ mod tests {
         );
         assert_eq!(AppToggleHotkey::CtrlAltZ.label(), "Ctrl + Alt + Z");
         assert_eq!(AppToggleHotkey::CtrlShiftZ.label(), "Ctrl + Shift + Z");
+    }
+
+    #[test]
+    fn composition_underline_defaults_true_and_roundtrips_false() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.composition_underline);
+
+        // Legacy JSON missing `composition_underline` must default to true
+        let legacy_json = serde_json::to_string(&cfg)
+            .unwrap()
+            .replace(",\"composition_underline\":true", "");
+        let parsed_legacy: AppConfig = serde_json::from_str(&legacy_json).unwrap();
+        assert!(parsed_legacy.composition_underline);
+
+        // Toggling to false round-trips cleanly
+        cfg.composition_underline = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!parsed.composition_underline);
     }
 }
