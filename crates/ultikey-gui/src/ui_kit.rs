@@ -557,7 +557,7 @@ pub fn custom_white_titlebar(ui: &mut Ui, ctx: &egui::Context, p: &Palette, titl
         let back = Rect::from_center_size(pos2(xc.x + 1.2, xc.y - 1.2), vec2(8.0, 8.0));
         let front = Rect::from_center_size(pos2(xc.x - 1.2, xc.y + 1.2), vec2(8.0, 8.0));
         ui.painter().rect_stroke(back, 0.0, max_stroke, StrokeKind::Inside);
-        ui.painter().rect_filled(front, 0.0, if max_resp.hovered() { p.bg_hover } else { Color32::WHITE });
+        ui.painter().rect_filled(front, 0.0, if max_resp.hovered() { p.bg_hover } else { p.bg_titlebar });
         ui.painter().rect_stroke(front, 0.0, max_stroke, StrokeKind::Inside);
     } else {
         let sq = Rect::from_center_size(xc, vec2(9.5, 9.5));

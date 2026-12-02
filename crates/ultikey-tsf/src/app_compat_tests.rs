@@ -2049,3 +2049,135 @@ fn visual_underline_on_vs_off_richedit50w_pixel_and_hot_reload_probe() {
     assert_eq!(h.text(), "tiếng việt ");
     let _ = std::fs::remove_file(&tmp_cfg);
 }
+
+#[test]
+fn deep_audit_regressions_tsf_com_macros_and_win32_edit() {
+    // 1. Deactivate() mid-word commits & closes open ITfComposition (zero orphaned underline / ref leak)
+    {
+        let h = TsfHarness::new_tsf_native(true);
+        h.type_ascii("tieengs");
+        assert!(h.open_compositions() >= 1);
+        let tip: ITfTextInputProcessor =
+            ComObjectInterface::<ITfTextInputProcessor>::as_interface_ref(&*h.svc).to_owned();
+        unsafe { tip.Deactivate().expect("Deactivate must succeed") };
+        assert_eq!(
+            h.open_compositions(),
+            0,
+            "Deactivate() mid-word must end open ITfComposition cleanly"
+        );
+        assert_eq!(h.text(), "tiếng");
+    }
+
+    // 2. Non-`;` macro prefixes (`/mail`) must NOT corrupt URLs/paths/digits (`example.com/mail`, `v2/mail`)
+    {
+        let h = TsfHarness::new_tsf_native(false);
+        {
+            let mut st = h.svc.state.borrow_mut();
+            st.app_cfg.macros_enabled = true;
+            st.app_cfg.macros.insert("/mail".into(), "demo@example.com".into());
+        }
+        // `example.com/mail` -> dot + slash put engine in code context, must NOT expand `/mail`
+        h.type_ascii("example.com/mail ");
+        assert_eq!(h.text(), "example.com/mail ");
+        // `v2/baos.vn` -> digit + slash put engine in code context, must NOT apply Telex `s` or start macro
+        h.type_ascii("v2/baos.vn ");
+        assert_eq!(h.text(), "example.com/mail v2/baos.vn ");
+        // Standalone `/mail ` at word boundary DOES expand
+        h.type_ascii("/mail ");
+        assert_eq!(h.text(), "example.com/mail v2/baos.vn demo@example.com ");
+    }
+
+    // 3. Consonantal `đ`-prefixed UniKey macro (`đc -> được`) expands even with auto_restore_english=true
+    {
+        let h = TsfHarness::new_tsf_native(false);
+        {
+            let mut st = h.svc.state.borrow_mut();
+            st.app_cfg.macros_enabled = true;
+            st.app_cfg.auto_restore_english = true;
+            st.app_cfg.macros.insert("đc".into(), "được".into());
+            st.engine.config.auto_restore_english = true;
+        }
+        h.type_ascii("ddc ");
+        assert_eq!(h.text(), "được ");
+    }
+
+    // 4. No-underline stale-caret recovery:
+    //    - prefix-preserving macro ("ok" -> "ok cảm ơn bạn") on relocated caret must NOT append tail to unrelated text
+    //    - `-` after relocated `;v` must emit `-` instead of being swallowed
+    {
+        let h = TsfHarness::new_cuas_win32_edit(
+            ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+            "hello world ",
+            false,
+            "notepad.exe",
+        );
+        {
+            let mut st = h.svc.state.borrow_mut();
+            st.app_cfg.macros_enabled = true;
+            st.app_cfg.macros.insert("ok".into(), "ok cảm ơn bạn".into());
+        }
+        let hwnd = h.child_hwnd.unwrap();
+        h.type_ascii("ok");
+        assert_eq!(h.text(), "hello world ok");
+        // User clicks caret back to position 5 (right after "hello") before pressing Space
+        set_hwnd_sel(hwnd, 5, 5);
+        h.type_ascii(" ");
+        assert_eq!(
+            h.text(),
+            "hello  world ok",
+            "relocated caret with prefix-preserving macro must only insert Space, never macro tail"
+        );
+
+        // Now type `;v`, relocate caret to start (0), and press `-`
+        let end = h.text().encode_utf16().count();
+        set_hwnd_sel(hwnd, end, end);
+        h.type_ascii(";v");
+        set_hwnd_sel(hwnd, 0, 0);
+        h.type_ascii("-");
+        assert!(
+            h.text().starts_with('-'),
+            "non-word key `-` after stale no-underline macro buffer must still be inserted; got {:?}",
+            h.text()
+        );
+    }
+
+    // 5. No-underline selection replacement in Win32 Edit preserves single-step EM_UNDO (Ctrl+Z)
+    {
+        let h = TsfHarness::new_cuas_win32_edit(
+            ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+            "hello world",
+            false,
+            "notepad.exe",
+        );
+        let hwnd = h.child_hwnd.unwrap();
+        // Select "world" (UTF-16 range 6..11) and type `a`
+        set_hwnd_sel(hwnd, 6, 11);
+        h.type_ascii("a");
+        assert_eq!(h.text(), "hello a");
+        // Single EM_UNDO must restore "hello world" (proving selection was not pre-cleared in a separate undo step)
+        const EM_UNDO: u32 = 0x00C7;
+        unsafe {
+            let _ = SendMessageW(hwnd, EM_UNDO, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(
+            h.text(),
+            "hello world",
+            "single Ctrl+Z after replacing selection in no-underline Win32 Edit must restore original text"
+        );
+    }
+
+    // 6. COM spec compliance: IEnumTfDisplayAttributeInfo::Next(ulcount > 1, ..., NULL) -> E_INVALIDARG
+    {
+        let provider: ITfDisplayAttributeProvider =
+            ComObject::new(UltiKeyTextService::new()).into_interface();
+        let enumerator = unsafe {
+            provider
+                .EnumDisplayAttributeInfo()
+                .expect("EnumDisplayAttributeInfo")
+        };
+        let mut out: [Option<ITfDisplayAttributeInfo>; 2] = [None, None];
+        let err = unsafe { enumerator.Next(&mut out, std::ptr::null_mut()) }
+            .expect_err("Next(2, ..., NULL) must return E_INVALIDARG");
+        assert_eq!(err.code(), E_INVALIDARG);
+    }
+}

@@ -1,9 +1,10 @@
 // Rust | crates/ultikey-gui/src/autostart.rs | Manage HKCU Run entry for UltiKey Control Panel
 
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_core::PCWSTR;
 
@@ -123,16 +124,37 @@ pub fn set_autostart(enable: bool) -> bool {
     let val = to_wide_null(VALUE_NAME);
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_WRITE,
-            &mut hkey,
-        )
-        .is_err()
-        {
-            return false;
+        if enable {
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        } else {
+            let open_res = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_WRITE,
+                &mut hkey,
+            );
+            if open_res == ERROR_FILE_NOT_FOUND {
+                clear_startup_approved_override();
+                return true;
+            }
+            if open_res.is_err() {
+                return false;
+            }
         }
         let ok = if enable {
             if let Some(cmd) = current_exe_command() {
@@ -147,9 +169,12 @@ pub fn set_autostart(enable: bool) -> bool {
                 false
             }
         } else {
-            let _ = RegDeleteValueW(hkey, PCWSTR(val.as_ptr()));
-            clear_startup_approved_override();
-            true
+            let del_res = RegDeleteValueW(hkey, PCWSTR(val.as_ptr()));
+            let removed = del_res.is_ok() || del_res == ERROR_FILE_NOT_FOUND;
+            if removed {
+                clear_startup_approved_override();
+            }
+            removed
         };
         let _ = RegCloseKey(hkey);
         ok

@@ -7,8 +7,9 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
 use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
+    TokenSessionId,
 };
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Com::{
@@ -22,7 +23,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_PROCESS_LOGON_FLAGS, CreateProcessWithTokenW,
-    LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    GetCurrentProcess, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -32,15 +33,22 @@ use windows::Win32::UI::Shell::{
     IShellLinkW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetShellWindow, GetWindowThreadProcessId, HWND_BROADCAST, PostMessageW, WM_APP,
+    FindWindowW, GetShellWindow, GetWindowThreadProcessId, HWND_BROADCAST, PostMessageW,
+    SPIF_SENDCHANGE, SYSTEM_PARAMETERS_INFO_ACTION, SystemParametersInfoW, WM_APP,
     WM_SETTINGCHANGE,
 };
 use windows_core::{Interface, PCWSTR, PWSTR};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 53;
+const SPI_SETLANGTOGGLE: SYSTEM_PARAMETERS_INFO_ACTION = SYSTEM_PARAMETERS_INFO_ACTION(0x005B);
+const CLSID_TEXT_SERVICE: &str = "{B9E47A10-6C21-4F3A-9D82-1A4E55F80C01}";
 const ULTIKEY_TIP_SPEC: &str =
     "042A:{B9E47A10-6C21-4F3A-9D82-1A4E55F80C01}{B9E47A10-6C21-4F3A-9D82-1A4E55F80C02}";
+const POWERSHELL_EXE: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+const TASKKILL_EXE: &str = r"C:\Windows\System32\taskkill.exe";
+const ICACLS_EXE: &str = r"C:\Windows\System32\icacls.exe";
+const EXPLORER_EXE: &str = r"C:\Windows\explorer.exe";
 
 pub const INSTALL_DIR: &str = r"C:\Program Files\UltiKey";
 pub const DATA_DIR: &str = r"C:\ProgramData\UltiKey";
@@ -210,7 +218,9 @@ fn sync_windows_input_profiles(install: bool) {
              if ($list) {{ \
                  $kept = New-Object 'System.Collections.Generic.List[Microsoft.InternationalSettings.Commands.WinUserLanguage]'; \
                  foreach ($item in $list) {{ \
-                     $null = $item.InputMethodTips.Remove($tip); \
+                     $rem = @($item.InputMethodTips | Where-Object {{ $_ -and -not $_.Equals($tip, 'OrdinalIgnoreCase') }}); \
+                     $item.InputMethodTips.Clear(); \
+                     foreach ($r in $rem) {{ $item.InputMethodTips.Add($r) }}; \
                      if ($item.InputMethodTips.Count -gt 0) {{ $kept.Add($item) }} \
                  }}; \
                  if ($kept.Count -eq 0) {{ $kept = New-WinUserLanguageList -Language 'en-US' }}; \
@@ -219,7 +229,7 @@ fn sync_windows_input_profiles(install: bool) {
         )
     };
     let _ = run_hidden(
-        "powershell.exe",
+        POWERSHELL_EXE,
         &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script],
     );
     // Run AFTER Set-WinUserLanguageList so any stale `0000042a` / `0x0409042A` ("VIE US") is evicted last.
@@ -253,7 +263,7 @@ fn stop_running_gui() {
     }
 
     for name in ["UltiKey.exe", "ultikey-gui.exe", "ultikey-daemon.exe"] {
-        let _ = Command::new("taskkill.exe")
+        let _ = Command::new(TASKKILL_EXE)
             .args(["/F", "/IM", name])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
@@ -261,27 +271,29 @@ fn stop_running_gui() {
     std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
+fn is_hotswap_backup_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ((lower.starts_with("ultikey_tsf.old") || lower.starts_with("ultikey_tsf_x86.old"))
+        && lower.ends_with(".dll"))
+        || ((lower.starts_with("ultikey.old")
+            || lower.starts_with("ultikey-ctl.old")
+            || lower.starts_with("ultikeysetup.old"))
+            && lower.ends_with(".exe"))
+}
+
 fn sweep_old_dlls(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if (s.starts_with("ultikey_tsf.old") || s.starts_with("ultikey_tsf_x86.old"))
-                && s.ends_with(".dll")
-            {
+            if is_hotswap_backup_name(&s) {
                 let _ = fs::remove_file(entry.path());
             }
         }
     }
 }
 
-/// Write file directly, or hot-swap via rename + `MOVEFILE_DELAY_UNTIL_REBOOT` if locked.
-/// Returns `Ok(true)` if a hot-swap rename was required (meaning an active process held the old file).
-fn write_file_with_hotswap(path: &Path, bytes: &[u8]) -> Result<bool, String> {
-    if fs::write(path, bytes).is_ok() {
-        return Ok(false);
-    }
-    // Locked by an open Windows process -> hot-swap rename and schedule old file cleanup on reboot
+fn unique_old_backup_path(path: &Path) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -292,17 +304,35 @@ fn write_file_with_hotswap(path: &Path, bytes: &[u8]) -> Result<bool, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("ultikey_tsf");
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("dll");
-    let backup = path.with_file_name(format!("{stem}.old.{stamp}.{pid}.{ext}"));
+    path.with_file_name(format!("{stem}.old.{stamp}.{pid}.{ext}"))
+}
+
+/// Write file directly, or hot-swap via rename + `MOVEFILE_DELAY_UNTIL_REBOOT` if locked.
+/// Returns `Ok(true)` if a hot-swap rename was required (meaning an active process held the old file).
+fn write_file_with_hotswap(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    let write_err = match fs::write(path, bytes) {
+        Ok(()) => return Ok(false),
+        Err(e) => e,
+    };
+    if !path.exists() {
+        return Err(format!("Không ghi được {}: {write_err}", path.display()));
+    }
+    // Locked by an open Windows process -> hot-swap rename and schedule old file cleanup on reboot
+    let backup = unique_old_backup_path(path);
 
     fs::rename(path, &backup)
         .map_err(|e| format!("File {} đang bị khóa và không đổi tên được: {e}", path.display()))?;
+
+    if let Err(e) = fs::write(path, bytes) {
+        // Roll back rename so the previous working binary is not left missing.
+        let _ = fs::rename(&backup, path);
+        return Err(format!("Không ghi được {}: {e}", path.display()));
+    }
 
     let backup_w = to_wide_null(&backup.to_string_lossy());
     unsafe {
         let _ = MoveFileExW(PCWSTR(backup_w.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
     }
-
-    fs::write(path, bytes).map_err(|e| format!("Không ghi được {}: {e}", path.display()))?;
     Ok(true)
 }
 
@@ -395,6 +425,8 @@ fn ensure_silent_language_hotkey() {
         set_reg_sz(hkey, "Hotkey", "1");
         unsafe {
             let _ = RegCloseKey(hkey);
+            // Reload win32k's cached language-toggle hotkey immediately without requiring logoff.
+            let _ = SystemParametersInfoW(SPI_SETLANGTOGGLE, 0, None, SPIF_SENDCHANGE);
             let _ = SendMessageTimeoutW(
                 HWND_BROADCAST,
                 WM_SETTINGCHANGE,
@@ -617,7 +649,7 @@ fn launch_unelevated(exe_path: &Path) {
     if !launched {
         if current_shell_pid() != 0 {
             // Fallback through running unelevated Windows Explorer shell
-            let _ = Command::new("explorer.exe").arg(exe_path).spawn();
+            let _ = Command::new(EXPLORER_EXE).arg(exe_path).spawn();
         } else {
             let _ = Command::new(exe_path).spawn();
         }
@@ -676,18 +708,47 @@ fn wait_for_fresh_explorer(old_shell_pid: u32, max_ticks_100ms: usize) -> bool {
 /// `explorer.exe` immediately loads the upgraded `ultikey_tsf.dll` instead of keeping the old
 /// hot-swapped `.old.*.dll` mapped in RAM. Always falls back to direct `explorer.exe` spawn if
 /// `CreateProcessWithTokenW` fails so the user's desktop/taskbar can never stay missing.
+fn current_session_id() -> Option<u32> {
+    let mut tok = HANDLE::default();
+    let mut sid = 0u32;
+    let mut ret_len = 0u32;
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return None;
+        }
+        let ok = GetTokenInformation(
+            tok,
+            TokenSessionId,
+            Some((&mut sid as *mut u32).cast()),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(tok);
+        ok.then_some(sid)
+    }
+}
+
 fn restart_windows_explorer() {
     let old_shell_pid = current_shell_pid();
     let saved_tok = duplicate_shell_primary_token();
-    let _ = Command::new("taskkill.exe")
-        .args(["/F", "/IM", "explorer.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    if let Some(session_id) = current_session_id() {
+        let filter = format!("SESSION eq {session_id}");
+        let _ = Command::new(TASKKILL_EXE)
+            .args(["/F", "/FI", &filter, "/IM", "explorer.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    } else {
+        let _ = Command::new(TASKKILL_EXE)
+            .args(["/F", "/IM", "explorer.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 
     // Give Winlogon's AutoRestartShell a brief window to bring a new Explorer PID back.
     let mut shell_ready = wait_for_fresh_explorer(old_shell_pid, 15);
 
-    let explorer_path = Path::new(r"C:\Windows\explorer.exe");
+    let explorer_path = Path::new(EXPLORER_EXE);
     // Tier 1: Relaunch Explorer explicitly with the saved unelevated user token.
     if !shell_ready
         && let Some(tok) = saved_tok
@@ -742,26 +803,36 @@ pub fn perform_install(
         .map_err(|e| format!("Không tạo được {}: {e}", log_dir.display()))?;
 
     let _ = run_hidden(
-        "icacls.exe",
+        ICACLS_EXE,
         &[
             DATA_DIR,
             "/grant",
             "*S-1-15-2-1:(OI)(CI)(RX)",
             "/grant",
+            "*S-1-15-2-2:(OI)(CI)(RX)",
+            "/grant",
             "*S-1-5-32-545:(OI)(CI)(M)",
             "/Q",
         ],
     );
+    let log_dir_s = log_dir.to_string_lossy().to_string();
     let _ = run_hidden(
-        "icacls.exe",
+        ICACLS_EXE,
         &[
-            &log_dir.to_string_lossy(),
+            &log_dir_s,
             "/grant",
             "*S-1-15-2-1:(OI)(CI)(M)",
+            "/grant",
+            "*S-1-15-2-2:(OI)(CI)(M)",
             "/grant",
             "*S-1-5-32-545:(OI)(CI)(M)",
             "/Q",
         ],
+    );
+    // Allow Low-IL & LPAC sandboxed hosts (Edge/Chrome/WebView2) to write logs and per-app states.
+    let _ = run_hidden(
+        ICACLS_EXE,
+        &[&log_dir_s, "/setintegritylevel", "(OI)(CI)L", "/Q"],
     );
 
     if !data_dir.join("config.json").exists() {
@@ -790,8 +861,9 @@ pub fn perform_install(
         && !cur_exe
             .to_string_lossy()
             .eq_ignore_ascii_case(&setup_copy_path.to_string_lossy())
+        && let Ok(bytes) = fs::read(&cur_exe)
     {
-        let _ = fs::copy(&cur_exe, &setup_copy_path);
+        let _ = write_file_with_hotswap(&setup_copy_path, &bytes);
     }
     register_arp_uninstall(&install_dir, &gui_path, &setup_copy_path);
 
@@ -850,6 +922,8 @@ pub fn perform_uninstall(mut on_progress: impl FnMut(u32, &str)) -> Result<Strin
             &["/u", "/s", &dll_x86_path.to_string_lossy()],
         );
     }
+    // Direct registry cleanup fallback in case a DLL was already deleted/corrupted or regsvr32 failed.
+    cleanup_tsf_registry_fallback();
 
     on_progress(75, "Đang xóa lối tắt, mục Installed Apps & khởi động...");
     set_autostart_registry(None);
@@ -867,19 +941,13 @@ pub fn perform_uninstall(mut on_progress: impl FnMut(u32, &str)) -> Result<Strin
             for entry in entries.flatten() {
                 let p = entry.path();
                 if fs::remove_file(&p).is_err() {
-                    let w = to_wide_null(&p.to_string_lossy());
-                    unsafe {
-                        let _ = MoveFileExW(
-                            PCWSTR(w.as_ptr()),
-                            PCWSTR::null(),
-                            MOVEFILE_DELAY_UNTIL_REBOOT,
-                        );
-                    }
+                    schedule_delete_locked_file(&p);
                 }
             }
         }
         if fs::remove_dir(&install_dir).is_err() {
-            // Schedule directory removal after all scheduled files inside it are removed on reboot.
+            // Schedule directory removal after all scheduled `.old.*` files inside it are removed on reboot.
+            // Windows only removes an empty directory here, so reinstalling before reboot stays safe.
             let dir_w = to_wide_null(&install_dir.to_string_lossy());
             unsafe {
                 let _ = MoveFileExW(
@@ -895,9 +963,57 @@ pub fn perform_uninstall(mut on_progress: impl FnMut(u32, &str)) -> Result<Strin
     Ok("Đã gỡ đăng ký UltiKey khỏi Windows. (File cấu hình giữ nguyên trong C:\\ProgramData\\UltiKey.)".to_string())
 }
 
+/// Remove residual COM CLSID and CTF TIP registry subtrees for both 64-bit and WoW64 32-bit views.
+fn cleanup_tsf_registry_fallback() {
+    let hklm_paths = [
+        format!(r"SOFTWARE\Classes\CLSID\{CLSID_TEXT_SERVICE}"),
+        format!(r"SOFTWARE\Classes\WOW6432Node\CLSID\{CLSID_TEXT_SERVICE}"),
+        format!(r"SOFTWARE\Microsoft\CTF\TIP\{CLSID_TEXT_SERVICE}"),
+        format!(r"SOFTWARE\WOW6432Node\Microsoft\CTF\TIP\{CLSID_TEXT_SERVICE}"),
+    ];
+    for sub in &hklm_paths {
+        let w = to_wide_null(sub);
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(w.as_ptr()));
+        }
+    }
+    let hkcu_tip = to_wide_null(&format!(r"Software\Microsoft\CTF\TIP\{CLSID_TEXT_SERVICE}"));
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(hkcu_tip.as_ptr()));
+    }
+}
+
+/// Rename a locked file to a unique `.old.*` name BEFORE scheduling `MOVEFILE_DELAY_UNTIL_REBOOT`.
+/// Prevents `PendingFileRenameOperations` from deleting a freshly reinstalled live binary on next reboot.
+fn schedule_delete_locked_file(path: &Path) {
+    let target = if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_hotswap_backup_name)
+    {
+        path.to_path_buf()
+    } else {
+        let renamed = unique_old_backup_path(path);
+        if fs::rename(path, &renamed).is_ok() {
+            renamed
+        } else {
+            path.to_path_buf()
+        }
+    };
+    let w = to_wide_null(&target.to_string_lossy());
+    unsafe {
+        let _ = MoveFileExW(
+            PCWSTR(w.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_fresh_explorer_pid;
+    use super::{is_fresh_explorer_pid, is_hotswap_backup_name, write_file_with_hotswap};
+    use std::path::Path;
 
     #[test]
     fn explorer_restart_wait_rejects_dying_pid_and_missing_taskbar() {
@@ -913,5 +1029,24 @@ mod tests {
         // When Explorer was already dead before restart (old_shell_pid == 0), any valid non-zero pair is ready
         assert!(is_fresh_explorer_pid(0, 9100, 9100));
         assert!(!is_fresh_explorer_pid(0, 9100, 0));
+    }
+
+    #[test]
+    fn hotswap_backup_names_and_fresh_write_error_handling() {
+        assert!(is_hotswap_backup_name("ultikey_tsf.old.123.45.dll"));
+        assert!(is_hotswap_backup_name("ultikey_tsf_x86.old.123.45.dll"));
+        assert!(is_hotswap_backup_name("UltiKey.old.123.45.exe"));
+        assert!(is_hotswap_backup_name("ultikey-ctl.old.123.45.exe"));
+        assert!(is_hotswap_backup_name("UltiKeySetup.old.123.45.exe"));
+        assert!(!is_hotswap_backup_name("ultikey_tsf.dll"));
+        assert!(!is_hotswap_backup_name("UltiKey.exe"));
+
+        // Fresh write to a non-existent parent dir must return the real write error, not a rename error
+        let missing = Path::new(r"Z:\__ultikey_nonexistent_dir_test__\file.dll");
+        let err = write_file_with_hotswap(missing, b"test").unwrap_err();
+        assert!(
+            err.contains("Không ghi được"),
+            "expected direct write error, got: {err}"
+        );
     }
 }

@@ -162,9 +162,13 @@ pub fn decompose_vowel(ch: char) -> Option<(BaseVowel, Tone, bool)> {
 }
 
 /// Strip all Vietnamese diacritics and tones to ASCII lowercase for fuzzy/prefix matching.
+/// Also strips Unicode combining diacritical marks (`U+0300..=U+036F`) for NFD inputs.
 pub fn fold_vietnamese_ascii(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
         if ch == 'đ' || ch == 'Đ' {
             out.push('d');
         } else if let Some((base, _, _)) = decompose_vowel(ch) {

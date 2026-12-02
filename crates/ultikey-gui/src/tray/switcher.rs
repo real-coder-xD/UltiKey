@@ -71,8 +71,15 @@ pub(super) fn ensure_silent_language_hotkey() {
             }
         }
         unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SYSTEM_PARAMETERS_INFO_ACTION,
+                SendMessageTimeoutW, SystemParametersInfoW,
+            };
+            const SPI_SETLANGTOGGLE: SYSTEM_PARAMETERS_INFO_ACTION =
+                SYSTEM_PARAMETERS_INFO_ACTION(0x005B);
             let _ = RegCloseKey(hkey);
+            // Notify win32k to immediately reload `gfsLangToggle` in the live session (without logoff)
+            let _ = SystemParametersInfoW(SPI_SETLANGTOGGLE, 0, None, SPIF_SENDCHANGE);
             let _ = SendMessageTimeoutW(
                 HWND_BROADCAST,
                 WM_SETTINGCHANGE,
@@ -276,9 +283,6 @@ fn move_switcher_offscreen(h: HWND) {
     let Some(entry) = list.iter_mut().find(|c| c.hwnd_raw == h.0 as isize) else {
         return;
     };
-    if entry.moved_from.is_some() {
-        return;
-    }
     let mut rc = RECT::default();
     if unsafe { GetWindowRect(h, &mut rc) }.is_err() {
         return;
@@ -286,7 +290,11 @@ fn move_switcher_offscreen(h: HWND) {
     if rc.left <= -30000 {
         return;
     }
-    entry.moved_from = Some((rc.left, rc.top));
+    // Preserve the original on-screen coordinates the first time; always re-park if InputSwitch.dll
+    // moved the popup back on-screen during EVENT_OBJECT_SHOW.
+    if entry.moved_from.is_none() {
+        entry.moved_from = Some((rc.left, rc.top));
+    }
     unsafe {
         let _ = SetWindowPos(
             h,

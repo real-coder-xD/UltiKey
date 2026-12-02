@@ -760,12 +760,15 @@ pub fn convert_rtf_to_unicode(rtf: &str) -> (LegacyEncoding, String) {
 }
 
 /// Remove all Vietnamese accents & diacritics while preserving original letter casing.
+/// Normalizes Unicode NFD input first so macOS/PDF decomposed combining marks are also stripped.
 pub fn strip_vietnamese_diacritics(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
+    let normalized = nfd_to_nfc(input);
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
         match ch {
             'đ' => out.push('d'),
             'Đ' => out.push('D'),
+            other if ('\u{0300}'..='\u{036F}').contains(&other) => {}
             other => {
                 if let Some((base, _, upper)) = decompose_vowel(other) {
                     let plain = base.plain_ascii();

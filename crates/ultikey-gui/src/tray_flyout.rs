@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS, FW_BOLD, FW_NORMAL,
     FW_SEMIBOLD, GetDC, GetDeviceCaps, GetMonitorInfoW, HGDIOBJ, InvalidateRect, LOGPIXELSX,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ReleaseDC, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -28,7 +28,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW,
+    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST,
+    IDC_ARROW,
     IDC_HAND, IsWindowVisible, LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_SHOWWINDOW,
     SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSW,
@@ -1287,14 +1288,25 @@ fn handle_click(hwnd: HWND, id: HitId) {
         sync_external_config(st);
         callback = Some(st.on_event.clone());
         let mut mutate_cfg = |f: &dyn Fn(&mut AppConfig), note: &'static str| {
+            let mut saved = false;
             if let Ok(mut cfg) = st.shared_cfg.lock() {
+                let prev = cfg.clone();
                 f(&mut cfg);
                 if cfg.save(&st.cfg_path).is_ok() {
                     st.cfg_mtime = fs::metadata(&st.cfg_path).and_then(|m| m.modified()).ok();
+                    saved = true;
+                } else {
+                    *cfg = prev;
                 }
             }
-            pending_events.push(FlyoutEvent::ConfigChanged);
-            pending_events.push(FlyoutEvent::StatusNote(note));
+            if saved {
+                pending_events.push(FlyoutEvent::ConfigChanged);
+                pending_events.push(FlyoutEvent::StatusNote(note));
+            } else {
+                pending_events.push(FlyoutEvent::StatusNote(
+                    "Không lưu được config.json (kiểm tra quyền ghi)",
+                ));
+            }
         };
 
             match id {
@@ -1409,6 +1421,14 @@ fn handle_click(hwnd: HWND, id: HitId) {
         }
     }
 
+    // Invoke navigation/window-opening callbacks BEFORE hiding the flyout so UltiKey retains
+    // foreground ownership when transferring focus to the main Settings window.
+    if let Some(cb) = callback {
+        for ev in pending_events {
+            cb(ev);
+        }
+    }
+
     if should_hide {
         if let Ok(mut guard) = FLYOUT.lock()
             && let Some(st) = guard.as_mut()
@@ -1422,12 +1442,6 @@ fn handle_click(hwnd: HWND, id: HitId) {
     } else if repaint {
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-    }
-
-    if let Some(cb) = callback {
-        for ev in pending_events {
-            cb(ev);
         }
     }
 }
@@ -1531,11 +1545,24 @@ unsafe extern "system" fn flyout_wndproc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let is_interactive = FLYOUT
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|s| s.hover))
-                .is_some();
+            // Compute live hit-test from current cursor position (WM_SETCURSOR arrives before WM_MOUSEMOVE)
+            let is_interactive = unsafe {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                    FLYOUT
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref().and_then(|s| {
+                                Layout::compute()
+                                    .hit_test(pt.x as f32 / s.dpi_scale, pt.y as f32 / s.dpi_scale)
+                            })
+                        })
+                        .is_some()
+                } else {
+                    false
+                }
+            };
             unsafe {
                 let id = if is_interactive { IDC_HAND } else { IDC_ARROW };
                 if let Ok(cur) = LoadCursorW(None, id) {

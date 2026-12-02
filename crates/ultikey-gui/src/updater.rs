@@ -49,14 +49,18 @@ pub fn normalize_repo_slug(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64, bool)> {
     let cleaned = v.trim().trim_start_matches(['v', 'V']);
-    let core = cleaned.split(['-', '+']).next().unwrap_or(cleaned);
+    let without_build = cleaned.split('+').next().unwrap_or(cleaned);
+    let (core, is_stable) = match without_build.split_once('-') {
+        Some((c, _pre)) => (c, false),
+        None => (without_build, true),
+    };
     let mut it = core.split('.');
     let major = it.next()?.parse::<u64>().ok()?;
     let minor = it.next().unwrap_or("0").parse::<u64>().ok()?;
     let patch = it.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    Some((major, minor, patch, is_stable))
 }
 
 pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
@@ -220,6 +224,9 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.2.0", "invalid"));
+        // Prerelease < stable for identical major.minor.patch
+        assert!(is_newer_version("0.2.0-beta.1", "v0.2.0"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0-rc1"));
     }
 
     #[test]

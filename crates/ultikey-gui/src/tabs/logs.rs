@@ -7,6 +7,7 @@ impl UltiKeyApp {
         if self.last_log_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh_logs();
         }
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
 
         ui.label(
             RichText::new("Nhật ký & Gỡ lỗi")
@@ -58,10 +59,17 @@ impl UltiKeyApp {
                     )
                     .clicked()
                     {
-                        let _ = fs::write(default_log_path(), "");
-                        self.refresh_logs();
-                        self.status_msg = "Đã dọn sạch ultikey.log".to_string();
-                        self.status_ok = true;
+                        match fs::write(default_log_path(), "") {
+                            Ok(()) => {
+                                self.refresh_logs();
+                                self.status_msg = "Đã dọn sạch ultikey.log".to_string();
+                                self.status_ok = true;
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("Không xóa được ultikey.log: {e}");
+                                self.status_ok = false;
+                            }
+                        }
                     }
                     if icon_action_button(
                         ui,

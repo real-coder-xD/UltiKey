@@ -169,10 +169,11 @@ pub struct TypingEngine {
     /// True when user explicitly double-tapped a trigger key to undo a mark/tone
     /// (keeps undone `cells` without re-triggering transforms or duplicating the undo key).
     undo_locked: bool,
-    /// Records `(undone_key_lower, raw_len_at_undo)` when `undo_locked` is entered so natural
-    /// multi-syllable English words with double `ss`/`ff`/`rr`/`dd` followed by a vowel/`l`
-    /// (`messenger`, `buffering`, `bosses`, `baffled`, `daddy`) restore cleanly without dropping a letter.
-    undo_trigger: Option<(char, usize)>,
+    /// Records `(undone_key_lower, raw_len_at_undo, cells_len_at_undo)` when `undo_locked` is entered
+    /// so natural multi-syllable English words with double `ss`/`ff`/`rr`/`dd` followed by a vowel/`l`
+    /// (`messenger`, `buffering`, `bosses`, `baffled`, `daddy`) restore cleanly without dropping a letter,
+    /// while backspacing across the undo boundary cleanly unlocks Telex and re-syncs `raw`.
+    undo_trigger: Option<(char, usize, usize)>,
     /// Tracks whether `ư` in the current syllable came from standalone Telex `w` (so `ww` -> `w`).
     standalone_w_idx: Option<usize>,
     /// Tracks whether any Vietnamese transformation (tone, circumflex, breve, horn, đ) happened.
@@ -240,7 +241,7 @@ impl TypingEngine {
         self.undo_trigger = self
             .raw
             .last()
-            .map(|c| (c.to_ascii_lowercase(), self.raw.len()));
+            .map(|c| (c.to_ascii_lowercase(), self.raw.len(), self.cells.len()));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -249,6 +250,29 @@ impl TypingEngine {
 
     pub fn is_code_passthrough(&self) -> bool {
         self.code_passthrough
+    }
+
+    /// True when the engine is currently inside or immediately attached to a code/URL/path/digit
+    /// token (`code_passthrough`, `foo.`, `https:`, `std:`, `8080`). Non-`;` macro prefixes (`/`, `:`)
+    /// must stay disabled here so URLs and scoped identifiers are never hijacked.
+    pub fn is_in_code_context(&self) -> bool {
+        self.code_passthrough
+            || self.after_dot_no_space
+            || self.after_colon_no_space
+            || self.after_digit_no_space
+    }
+
+    /// When auto-restore reverted a short word containing Vietnamese marks (e.g. `ddc` -> `đc`,
+    /// `ddk` -> `đk`), returns the pre-restore rendered cells so UniKey consonantal macros like
+    /// `đc -> được` can still match on commit.
+    pub fn unrestored_cells_text(&self) -> Option<String> {
+        if self.restored_raw && !self.code_passthrough && !self.cells.is_empty() && self.cells.len() <= 7 {
+            let s = self.render_cells();
+            if s != self.raw_string() {
+                return Some(s);
+            }
+        }
+        None
     }
 
     pub fn raw_string(&self) -> String {
@@ -291,10 +315,41 @@ impl TypingEngine {
                 transformed: false,
             };
         }
-        if self.restored_raw || self.code_passthrough || self.undo_locked || !self.config.enabled {
+        if self.undo_locked {
+            self.cells.pop();
+            if self.cells.is_empty() {
+                self.reset();
+                return KeyOutcome {
+                    text: String::new(),
+                    transformed: false,
+                };
+            }
+            // If user backspaced to or past the undo point, unlock Telex and resync `raw` from
+            // `cells` so deleted chars can never resurrect on commit and Vietnamese typing resumes.
+            let crossed_undo = self
+                .undo_trigger
+                .is_none_or(|(_, _, undo_cells_len)| self.cells.len() < undo_cells_len);
+            if crossed_undo {
+                self.undo_locked = false;
+                self.undo_trigger = None;
+                let parts = self.parse_parts();
+                if parts.vowels().is_empty() {
+                    self.tone = Tone::None;
+                }
+                self.has_mark = self.tone != Tone::None || self.has_structural_cell_mark();
+                self.rebuild_raw_from_cells();
+            } else {
+                self.raw.pop();
+            }
+            return KeyOutcome {
+                text: self.current_text(),
+                transformed: self.has_mark && !self.undo_locked,
+            };
+        }
+        if self.restored_raw || self.code_passthrough || !self.config.enabled {
             self.raw.pop();
             self.cells.pop();
-            if self.raw.is_empty() || (self.undo_locked && self.cells.is_empty()) {
+            if self.raw.is_empty() {
                 self.reset();
             }
             return KeyOutcome {
@@ -482,7 +537,7 @@ impl TypingEngine {
                         self.restored_raw = true;
                     } else if self.config.auto_restore_english
                         && !is_english_override(&cells_str)
-                        && let Some((undone_k, undo_pos)) = self.undo_trigger
+                        && let Some((undone_k, undo_pos, _)) = self.undo_trigger
                         && matches!(undone_k, 's' | 'f' | 'r' | 'd')
                         && let Some(&next_ch) = self.raw.get(undo_pos)
                     {

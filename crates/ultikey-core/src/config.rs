@@ -256,7 +256,10 @@ impl AppConfig {
     /// Returns true if expanding `word` will produce multi-line output (`\n`).
     pub fn macro_is_multiline(&self, word: &str) -> bool {
         self.find_macro_template(word)
-            .map(|(tpl, _)| tpl.contains('\n') || tpl.contains('\r') || tpl.contains(r"\n"))
+            .map(|(tpl, _)| {
+                let expanded = expand_escape_sequences(tpl);
+                expanded.contains('\n') || expanded.contains('\r')
+            })
             .unwrap_or(false)
     }
 

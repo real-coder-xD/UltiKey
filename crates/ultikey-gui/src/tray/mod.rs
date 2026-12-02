@@ -192,6 +192,7 @@ pub enum TrayUiCommand {
 #[derive(Clone)]
 pub struct TrayController {
     hwnd_raw: Arc<Mutex<isize>>,
+    thread_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 impl TrayController {
@@ -222,6 +223,13 @@ impl TrayController {
                     LPARAM(0),
                 );
             }
+        }
+        // Wait for the tray thread's WM_DESTROY to finish NIM_DELETE & uncloaking before ExitProcess
+        if let Ok(mut slot) = self.thread_handle.lock()
+            && let Some(handle) = slot.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -334,7 +342,7 @@ pub fn spawn_tray(
     let hwnd_raw = Arc::new(Mutex::new(0isize));
     let hwnd_slot = hwnd_raw.clone();
 
-    thread::spawn(move || {
+    let join_handle = thread::spawn(move || {
         let hr_com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let need_uninit = hr_com.is_ok();
 
@@ -521,7 +529,13 @@ pub fn spawn_tray(
     });
 
     let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(500));
-    (TrayController { hwnd_raw }, rx)
+    (
+        TrayController {
+            hwnd_raw,
+            thread_handle: Arc::new(Mutex::new(Some(join_handle))),
+        },
+        rx,
+    )
 }
 
 fn copy_wide_trunc(dst: &mut [u16], text: &str) {
@@ -1715,9 +1729,13 @@ fn verify_pending_windows_switch(st: &ThreadLocalTray) {
             win_space_busy,
         },
         || {
-            // Best-effort restore foreground for non-elevated apps so Win+Space applies cleanly
-            // without UIPI blocking SendInput on Administrator windows.
-            if let Some(lh) = last_hwnd
+            // If an elevated Admin window currently owns foreground, briefly take Medium-Integrity
+            // focus on our hidden helper HWND so SendInput is not dropped by UIPI; otherwise
+            // best-effort restore foreground for non-elevated apps.
+            let fg_now = unsafe { GetForegroundWindow() };
+            if !fg_now.0.is_null() && is_window_elevated(fg_now) {
+                hold_medium_integrity_focus_for_win_space(st);
+            } else if let Some(lh) = last_hwnd
                 && !is_bare_desktop_class(&get_window_class_name(lh))
                 && !is_window_elevated(lh)
             {

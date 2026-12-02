@@ -707,14 +707,15 @@ impl UltiKeyEditSession_Impl {
             if del_len == 0 && ins_u16.is_empty() {
                 return Ok(());
             }
-            if del_len > 0 && !self.verify_direct_caret_matches(ec, &prev_direct, win32_edit) {
-                // Caret moved mid-word: never overwrite unrelated text, but still emit any
-                // eaten boundary key (Space/punctuation) at the current cursor.
+            if !self.verify_direct_caret_matches(ec, &prev_direct, win32_edit) {
+                // Caret moved mid-word or user dragged a selection: never overwrite unrelated
+                // text or inject prefix-macro tails, and replace any active selection cleanly
+                // when emitting an eaten boundary key (Space/punctuation).
                 if let Some(ch) = boundary_fallback {
                     let mut buf = [0u16; 2];
                     let b_u16 = ch.encode_utf16(&mut buf);
                     let cur_edit = resolve_context_win32_edit_hwnd(&self.context, None);
-                    let _ = self.do_replace_suffix_atomic(ec, 0, b_u16, false, cur_edit)?;
+                    let _ = self.do_replace_suffix_atomic(ec, 0, b_u16, true, cur_edit)?;
                 }
                 return Ok(());
             }
@@ -960,11 +961,16 @@ impl UltiKeyEditSession_Impl {
 pub(crate) fn compute_utf16_diff(prev: &str, next: &str) -> (i32, Vec<u16>) {
     let prev_u16: Vec<u16> = prev.encode_utf16().collect();
     let next_u16: Vec<u16> = next.encode_utf16().collect();
-    let common = prev_u16
+    let mut common = prev_u16
         .iter()
         .zip(next_u16.iter())
         .take_while(|(a, b)| a == b)
         .count();
+    // Never split a UTF-16 surrogate pair when two astral chars share the same high surrogate
+    // (e.g. `😀` [0xD83D, 0xDE00] vs `😂` [0xD83D, 0xDE02]).
+    if common > 0 && (0xD800..=0xDBFF).contains(&prev_u16[common - 1]) {
+        common -= 1;
+    }
     let delete_len = (prev_u16.len() - common) as i32;
     (delete_len, next_u16[common..].to_vec())
 }
@@ -1045,7 +1051,9 @@ mod tests {
         // English auto-restore on commit (`têlêx` -> `telex `)
         assert_eq!(compute_utf16_diff("têlêx", "telex "), (4, u16s("elex ")));
 
-        // Non-BMP emoji/surrogate pair (2 UTF-16 code units) handled accurately
+        // Non-BMP emoji/surrogate pair (2 UTF-16 code units) handled accurately — including
+        // two emojis sharing the exact same high surrogate (`0xD83D`: `😀` vs `😂`).
         assert_eq!(compute_utf16_diff("a😀", "a🎉"), (2, u16s("🎉")));
+        assert_eq!(compute_utf16_diff("a😀", "a😂"), (2, u16s("😂")));
     }
 }

@@ -130,6 +130,9 @@ impl IEnumTfDisplayAttributeInfo_Impl for UltiKeyEnumDisplayAttributeInfo_Impl {
         if ulcount > 0 && rginfo.is_null() {
             return Err(E_INVALIDARG.into());
         }
+        if ulcount > 1 && pcfetched.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
         let mut fetched = 0u32;
         while fetched < ulcount && self.index.get() == 0 {
             let info = UltiKeyDisplayAttributeInfo::create();

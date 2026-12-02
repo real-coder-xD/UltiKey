@@ -223,3 +223,55 @@ fn audit_adversarial_mark_keys_probe() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn backspace_across_undo_boundary_unlocks_composition() {
+    let mut eng = TypingEngine::new(EngineConfig {
+        method: InputMethod::Telex,
+        auto_restore_english: true,
+        ..Default::default()
+    });
+
+    // Without backspace across undo boundary: English double-consonant `boss` restores to `boss`, non-English `baff` stays `baf`
+    assert_eq!(type_with_bs(&mut eng, "boss"), "boss");
+    assert_eq!(type_with_bs(&mut eng, "baff"), "baf");
+
+    // Backspacing across the undone key unlocks composition cleanly so subsequent marks/tones work
+    assert_eq!(type_with_bs(&mut eng, "baff<na"), "bân");
+    assert_eq!(type_with_bs(&mut eng, "baff<ns"), "bán");
+    assert_eq!(type_with_bs(&mut eng, "cass<<aos"), "cáo");
+    assert_eq!(type_with_bs(&mut eng, "boss<s"), "bó");
+}
+
+#[test]
+fn macro_is_multiline_ignores_escaped_backslash_n() {
+    let mut cfg = ultikey_core::config::AppConfig::default();
+    cfg.macros.insert(";path".into(), r"C:\\newfolder".into());
+    cfg.macros.insert(";multi".into(), r"line1\nline2".into());
+    assert!(
+        !cfg.macro_is_multiline(";path"),
+        "escaped \\\\n must not be treated as a multiline newline"
+    );
+    assert!(cfg.macro_is_multiline(";multi"));
+}
+
+#[test]
+fn nfd_diacritic_stripping_and_ascii_folding() {
+    let nfd = "Tie\u{0302}\u{0301}ng Vie\u{0302}\u{0323}t \u{0111}e\u{0323}p";
+    assert_eq!(ultikey_core::converter::strip_vietnamese_diacritics(nfd), "Tieng Viet dep");
+    assert_eq!(ultikey_core::tables::fold_vietnamese_ascii(nfd), "tieng viet dep");
+}
+
+#[test]
+fn unrestored_cells_text_preserves_consonantal_d_macros() {
+    let mut eng = TypingEngine::new(EngineConfig {
+        method: InputMethod::Telex,
+        auto_restore_english: true,
+        ..Default::default()
+    });
+    for ch in "ddc".chars() {
+        let _ = eng.push_char(ch);
+    }
+    assert_eq!(eng.unrestored_cells_text().as_deref(), Some("đc"));
+    assert_eq!(eng.commit(), "ddc"); // Without macro, auto_restore_english still restores `ddc`
+}

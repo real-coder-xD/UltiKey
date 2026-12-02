@@ -690,7 +690,7 @@ impl UltiKeyTextService {
         }
         if st.engine.is_empty()
             && st.app_cfg.has_macro_prefix(ch)
-            && (ch == ';' || !st.engine.is_code_passthrough())
+            && (ch == ';' || !st.engine.is_in_code_context())
         {
             return true;
         }
@@ -877,15 +877,21 @@ impl UltiKeyTextService_Impl {
         let mut st = self.state.borrow_mut();
         if !st.macro_buf.is_empty() {
             let raw = std::mem::take(&mut st.macro_buf);
-            st.engine.reset_all();
             if allow_macro
                 && let Some(expanded) = expand_macro_lazy(&st.app_cfg, &raw)
             {
+                st.engine.reset_all();
                 return expanded;
+            }
+            if let Some(b) = boundary {
+                st.engine.commit_with_boundary(b);
+            } else {
+                st.engine.reset_all();
             }
             return (raw, 0, false);
         }
         let raw_before_commit = st.engine.raw_string();
+        let pre_restore_cells = st.engine.unrestored_cells_text();
         let committed = match boundary {
             Some(b) => st.engine.commit_with_boundary(b),
             None => {
@@ -896,6 +902,14 @@ impl UltiKeyTextService_Impl {
         };
         if allow_macro {
             if let Some(expanded) = expand_macro_lazy(&st.app_cfg, &committed) {
+                return expanded;
+            }
+            // Match consonantal `đ`-prefixed UniKey macros (`đc -> được`, `đk -> đăng ký`) even
+            // when `auto_restore_english` reverted the unfinished consonant cluster to raw (`ddc`).
+            if let Some(ref pre) = pre_restore_cells
+                && pre != &committed
+                && let Some(expanded) = expand_macro_lazy(&st.app_cfg, pre)
+            {
                 return expanded;
             }
             // Also check raw ASCII keystrokes so UniKey macros containing Telex triggers
@@ -1006,8 +1020,16 @@ impl UltiKeyTextService_Impl {
             }
             st.last_toggle_at = Some(Instant::now());
         }
-        if let Some(ctx) = context {
-            self.commit_if_composing(ctx, false);
+        let resolved_ctx = context.cloned().or_else(|| {
+            self.state
+                .borrow()
+                .thread_mgr
+                .as_ref()
+                .and_then(|tm| unsafe { tm.GetFocus().ok() })
+                .and_then(|dm| unsafe { dm.GetTop().ok() })
+        });
+        if let Some(ref ctx) = resolved_ctx {
+            self.finalize_context_on_blur(ctx);
         }
         let next_enabled = {
             let mut st = self.state.borrow_mut();
@@ -1070,12 +1092,11 @@ impl UltiKeyTextService_Impl {
 
         let enabled = self.state.borrow().engine.config.enabled;
 
-        // English mode: only intercept KBDVNTC-remapped keys (`0..9`, `-`, `=`, `[`, `]`) to guarantee clean US ASCII
+        // English mode: only intercept KBDVNTC-remapped keys (`0..9`, `-`, `=`, `[`, `]`, Numpad `.`) to guarantee clean US ASCII
         if !enabled {
             if is_kbdvntc_remapped_vk(vk)
                 && let Some(ch) = vk_to_us_qwerty(vk)
             {
-                clear_focused_win32_edit_selection();
                 return self
                     .run_edit(
                         context,
@@ -1259,7 +1280,7 @@ impl UltiKeyTextService_Impl {
                     let text = if !st.macro_buf.is_empty()
                         || (st.engine.is_empty()
                             && st.app_cfg.has_macro_prefix(ch)
-                            && (ch == ';' || !st.engine.is_code_passthrough()))
+                            && (ch == ';' || !st.engine.is_in_code_context()))
                     {
                         st.macro_buf.push(ch);
                         st.macro_buf.clone()
@@ -1268,7 +1289,9 @@ impl UltiKeyTextService_Impl {
                     };
                     (text, ul)
                 };
-                if !was_composing {
+                // Only pre-clear Win32 Edit selections for underlined CUAS compositions; no-underline
+                // direct mode replaces any selection in a single EM_REPLACESEL (preserving Ctrl+Z undo).
+                if !was_composing && underline {
                     clear_focused_win32_edit_selection();
                 }
                 let stale = Rc::new(RefCell::new(false));
@@ -1292,20 +1315,40 @@ impl UltiKeyTextService_Impl {
                 }
                 if *stale.borrow() {
                     // Caret moved mid-word in no-underline mode (e.g. mouse click inside same control):
-                    // reset stale word buffer and immediately start fresh with `ch` at the new caret.
-                    let fresh_rendered = {
+                    // reset stale word buffer, re-evaluate whether `ch` starts a new word (rejecting
+                    // `-`/`_` from a stale macro_buf or VNI digits), and apply cleanly at the new caret.
+                    {
                         let mut st = self.state.borrow_mut();
                         st.engine.reset_all();
                         st.macro_buf.clear();
                         st.slot.borrow_mut().clear();
-                        if st.app_cfg.has_macro_prefix(ch) {
+                    }
+                    if !self.is_word_key(ch) {
+                        self.state.borrow_mut().engine.commit_with_boundary(ch);
+                        return self
+                            .run_edit(
+                                context,
+                                TF_ES_SYNC | TF_ES_READWRITE,
+                                EditOp::InsertDirect {
+                                    text: ch.to_string(),
+                                },
+                            )
+                            .is_ok();
+                    }
+                    let fresh_rendered = {
+                        let mut st = self.state.borrow_mut();
+                        if st.app_cfg.has_macro_prefix(ch)
+                            && (ch == ';' || !st.engine.is_in_code_context())
+                        {
                             st.macro_buf.push(ch);
                             st.macro_buf.clone()
                         } else {
                             st.engine.push_char(ch).text
                         }
                     };
-                    clear_focused_win32_edit_selection();
+                    if underline {
+                        clear_focused_win32_edit_selection();
+                    }
                     let stale2 = Rc::new(RefCell::new(false));
                     if self
                         .run_edit(
@@ -1338,7 +1381,6 @@ impl UltiKeyTextService_Impl {
                     self.commit_text_cleanly(context, format!("{committed}{ch}"), steps, Some(ch));
                     return true;
                 } else {
-                    clear_focused_win32_edit_selection();
                     self.state.borrow_mut().engine.commit_with_boundary(ch);
                     return self
                         .run_edit(
@@ -1417,6 +1459,27 @@ impl UltiKeyTextService_Impl {
     }
 
     fn deactivate_internal(&self) -> Result<()> {
+        // Close any active composition & clear GUID_PROP_ATTRIBUTE before tearing down the service
+        // so switching layouts mid-word (Win+Space / Alt+Shift) never orphans an underlined span or
+        // leaks a COM reference to `&self.sink`.
+        let active_ctx = {
+            let has_open = self.is_composing()
+                || self.state.borrow().slot.borrow().composition.is_some();
+            if has_open {
+                self.state
+                    .borrow()
+                    .thread_mgr
+                    .as_ref()
+                    .and_then(|tm| unsafe { tm.GetFocus().ok() })
+                    .and_then(|dm| unsafe { dm.GetTop().ok() })
+            } else {
+                None
+            }
+        };
+        if let Some(ctx) = active_ctx {
+            self.finalize_context_on_blur(&ctx);
+        }
+
         let (tm_opt, tid, cookie, active_pk, host_exe, debug) = {
             let mut st = self.state.borrow_mut();
             st.engine.reset_all();
