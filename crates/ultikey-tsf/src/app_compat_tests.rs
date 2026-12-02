@@ -9,7 +9,11 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+use ultikey_core::ToneStyle;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    KLF_NOTELLSHELL, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, SetActiveWindow,
+    SetFocus, ToUnicodeEx, VK_DELETE,
+};
 use windows::Win32::UI::TextServices::{
     CLSID_TF_ThreadMgr, ITextStoreACP, ITextStoreACP_Impl, ITextStoreACPSink,
     ITfCompositionView, ITfContextComposition, ITfContextOwnerCompositionSink,
@@ -921,6 +925,8 @@ impl TsfHarness {
                 '\\' => VK_OEM_5.0,
                 '\x08' => VK_BACK.0,
                 '\x1b' => VK_ESCAPE.0,
+                '\'' => VK_OEM_7.0,
+                '`' => VK_OEM_3.0,
                 _ => panic!("unsupported test char: {ch:?}"),
             };
             let _ = self.send_vk(vk);
@@ -1490,6 +1496,267 @@ fn tsf_native_chromium_electron_full_matrix() {
             h.text().starts_with(" xin "),
             "TSF native stale-caret Space must insert space cleanly at relocated caret: {:?}",
             h.text()
+        );
+    }
+}
+
+#[test]
+fn kbdvntc_live_windows_layout_diff_and_numpad_punctuation_suite() {
+    let _guard = super::tests::TEST_COM_LOCK.lock().unwrap();
+
+    // 1. Live Windows OS verification: query actual KBDUS (00000409) vs KBDVNTC (0000042a) across
+    //    ALL 254 VKs x Shift x NumLock and assert ZERO unshielded KBDVNTC remapped keys exist.
+    let us_klid = wide_nul("00000409");
+    let vn_klid = wide_nul("0000042a");
+    let hkl_us = unsafe { LoadKeyboardLayoutW(PCWSTR(us_klid.as_ptr()), KLF_NOTELLSHELL) }
+        .expect("00000409 US layout must load");
+    let hkl_vn = unsafe { LoadKeyboardLayoutW(PCWSTR(vn_klid.as_ptr()), KLF_NOTELLSHELL) }
+        .expect("0000042a KBDVNTC layout must load");
+
+    let to_key_text = |vk: u32, shift: bool, numlock: bool, hkl| -> String {
+        let mut state = [0u8; 256];
+        if shift {
+            state[VK_SHIFT.0 as usize] = 0x80;
+        }
+        if numlock {
+            state[0x90] = 0x01; // VK_NUMLOCK toggled
+        }
+        let scan = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, Some(hkl)) };
+        let mut buf = [0u16; 8];
+        // Flag 4 = keep keyboard dead-key state intact
+        let rc = unsafe { ToUnicodeEx(vk, scan, &state, &mut buf, 4, Some(hkl)) };
+        if rc <= 0 {
+            String::new()
+        } else {
+            let n = (rc as usize).min(buf.len());
+            String::from_utf16_lossy(&buf[..n])
+        }
+    };
+
+    let mut diff_count = 0usize;
+    for vk in 0x01u32..=0xFE {
+        for numlock in [true, false] {
+            for shift in [false, true] {
+                let us = to_key_text(vk, shift, numlock, hkl_us);
+                let vn = to_key_text(vk, shift, numlock, hkl_vn);
+                if us != vn {
+                    diff_count += 1;
+                    assert!(
+                        is_kbdvntc_remapped_vk(vk as u16),
+                        "Unshielded KBDVNTC key VK=0x{vk:02X} (shift={shift}, numlock={numlock}): US={us:?} vs VN={vn:?}"
+                    );
+                    let expected_ch = us.chars().next();
+                    assert_eq!(
+                        vk_to_us_qwerty_with_state(vk as u16, shift, false),
+                        expected_ch,
+                        "US QWERTY decoder mismatch for KBDVNTC key VK=0x{vk:02X} (shift={shift}): expected {expected_ch:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        diff_count >= 12,
+        "Expected KBDVNTC to differ from US QWERTY on digits, VK_DECIMAL, =, [, ]"
+    );
+
+    // 2. End-to-end Numpad `.` (`VK_DECIMAL = 0x6E`) & punctuation tests on real Notepad CUAS Edit
+    let h = TsfHarness::new_cuas_win32_edit(
+        ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+        "",
+        true,
+        "notepad.exe",
+    );
+    for underline in [true, false] {
+        h.set_underline(underline);
+        h.reset_hwnd("");
+
+        // 2a. IP address & decimals using Numpad `.` (`VK_DECIMAL`) in Vietnamese mode
+        h.type_ascii("192");
+        assert!(h.send_vk(VK_DECIMAL.0), "VK_DECIMAL must be eaten to shield from KBDVNTC ','");
+        h.type_ascii("168");
+        assert!(h.send_vk(VK_DECIMAL.0));
+        h.type_ascii("1");
+        assert!(h.send_vk(VK_DECIMAL.0));
+        h.type_ascii("1 ");
+        assert_eq!(
+            h.text(),
+            "192.168.1.1 ",
+            "Numpad decimal must output '.' not ',' (underline={underline})"
+        );
+
+        // 2b. Numpad `.` mid-word commits Vietnamese word + appends '.' cleanly
+        h.type_ascii("tieengs");
+        assert!(h.send_vk(VK_DECIMAL.0));
+        assert_eq!(
+            h.text(),
+            "192.168.1.1 tiếng.",
+            "Numpad decimal after Vietnamese word failed (underline={underline})"
+        );
+
+        // 2c. Numpad `.` after English auto-restore word (`telex` + Numpad `.` + `exe` -> `telex.exe`)
+        h.type_ascii(" telex");
+        assert!(h.send_vk(VK_DECIMAL.0));
+        h.type_ascii("exe ");
+        assert_eq!(
+            h.text(),
+            "192.168.1.1 tiếng. telex.exe ",
+            "Numpad decimal after English word + code passthrough failed (underline={underline})"
+        );
+
+        // 2d. Numpad `.` after macro (`;vn` + Numpad `.` -> `Việt Nam.`)
+        h.type_ascii(";vn");
+        assert!(h.send_vk(VK_DECIMAL.0));
+        assert_eq!(
+            h.text(),
+            "192.168.1.1 tiếng. telex.exe Việt Nam.",
+            "Numpad decimal after macro failed (underline={underline})"
+        );
+
+        // 2e. Numpad `.` in English mode (`enabled = false`, still on VIE KBDVNTC layout!)
+        h.set_enabled(false);
+        h.type_ascii(" 3");
+        assert!(
+            h.send_vk(VK_DECIMAL.0),
+            "VK_DECIMAL must STILL be shielded in English mode under VIE profile"
+        );
+        h.type_ascii("14");
+        assert_eq!(
+            h.text(),
+            "192.168.1.1 tiếng. telex.exe Việt Nam. 3.14",
+            "Numpad decimal in English mode must output '.' not ',' (underline={underline})"
+        );
+
+        // 2f. Numpad operators (`+`, `-`, `*`, `/`) mid-word commit cleanly + when idle pass through
+        h.set_enabled(true);
+        h.reset_hwnd("");
+        assert!(!h.svc.should_eat_key(Some(&h.context), WPARAM(VK_ADD.0 as usize), LPARAM(0)));
+        assert!(!h.svc.should_eat_key(Some(&h.context), WPARAM(VK_SUBTRACT.0 as usize), LPARAM(0)));
+        assert!(!h.svc.should_eat_key(Some(&h.context), WPARAM(VK_MULTIPLY.0 as usize), LPARAM(0)));
+        assert!(!h.svc.should_eat_key(Some(&h.context), WPARAM(VK_DIVIDE.0 as usize), LPARAM(0)));
+        // NumLock OFF sends VK_DELETE (never eaten)
+        assert!(!h.svc.should_eat_key(Some(&h.context), WPARAM(VK_DELETE.0 as usize), LPARAM(0)));
+
+        h.type_ascii("toans");
+        assert!(h.send_vk(VK_ADD.0));
+        h.type_ascii("hoas");
+        assert!(h.send_vk(VK_SUBTRACT.0));
+        h.type_ascii("lys");
+        assert!(h.send_vk(VK_MULTIPLY.0));
+        h.type_ascii("anh");
+        assert!(h.send_vk(VK_DIVIDE.0));
+        assert_eq!(
+            h.text(),
+            "toán+hoá-lý*anh/",
+            "Numpad operators mid-word commit failed (underline={underline})"
+        );
+
+        // 2g. All ASCII punctuation keys (`,`, `.`, `;`, `'`, `` ` ``, `-`, `=`, `[`, `]`, `/`, `\`)
+        h.reset_hwnd("");
+        h.type_ascii("chaof, banj. khoer; 'ok' `1` a-b=c [x] /y \\z ");
+        assert_eq!(
+            h.text(),
+            "chào, bạn. khoẻ; 'ok' `1` a-b=c [x] /y \\z ",
+            "All ASCII punctuation keys failed (underline={underline})"
+        );
+    }
+}
+
+#[test]
+fn vietnamese_diacritics_and_tone_marks_full_suite() {
+    let _guard = super::tests::TEST_COM_LOCK.lock().unwrap();
+
+    let h = TsfHarness::new_cuas_win32_edit(
+        ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+        "",
+        true,
+        "notepad.exe",
+    );
+
+    for underline in [true, false] {
+        h.set_underline(underline);
+
+        // 1. All 5 tones + tone removal (`z`) + live tone replacement (`s`->`f`->`r`->`x`->`j`)
+        h.reset_hwnd("");
+        h.svc.state.borrow_mut().engine.config.method = InputMethod::Telex;
+        h.svc.state.borrow_mut().engine.config.tone_style = ToneStyle::Modern;
+        h.type_ascii("ma mas maf mar max maj masz masf masfr masfrx masfrxj ");
+        assert_eq!(
+            h.text(),
+            "ma má mà mả mã mạ ma mà mả mã mạ ",
+            "Telex 5 tones / remove / replace failed (underline={underline})"
+        );
+
+        // 2. All vowel diacritics (`ă â ê ô ơ ư đ`) + standalone `w` -> `ư` in Telex
+        h.reset_hwnd("");
+        h.type_ascii("aw aa ee oo ow uw dd w ");
+        assert_eq!(
+            h.text(),
+            "ă â ê ô ơ ư đ ư ",
+            "Telex vowel diacritics failed (underline={underline})"
+        );
+
+        // 3. Double-tap undo for every tone & diacritic (`ss ff rr xx jj aa ee oo dd ww`)
+        h.reset_hwnd("");
+        h.type_ascii("cass maff marr maxx majj aaa eee ooo ddd aww oww uww ");
+        assert_eq!(
+            h.text(),
+            "cas maf mar max maj aa ee oo dd aw ow uw ",
+            "Telex double-tap undo failed (underline={underline})"
+        );
+
+        // 4. Tone placement: Modern (`hoà, thuý, khoẻ`) vs Classic (`hòa, thúy, khỏe`)
+        h.reset_hwnd("");
+        h.svc.state.borrow_mut().engine.config.tone_style = ToneStyle::Modern;
+        h.type_ascii("hoaf thuys khoer toanf quyf giar quas ");
+        assert_eq!(
+            h.text(),
+            "hoà thuý khoẻ toàn quỳ giả quá ",
+            "Modern tone placement failed (underline={underline})"
+        );
+
+        h.reset_hwnd("");
+        h.svc.state.borrow_mut().engine.config.tone_style = ToneStyle::Classic;
+        h.type_ascii("hoaf thuys khoer toanf quyf giar quas ");
+        assert_eq!(
+            h.text(),
+            "hòa thúy khỏe toàn quỳ giả quá ",
+            "Classic tone placement failed (underline={underline})"
+        );
+
+        // 5. Complex diphthongs/triphthongs + free-order tone & diacritic placement
+        h.reset_hwnd("");
+        h.svc.state.borrow_mut().engine.config.tone_style = ToneStyle::Modern;
+        h.type_ascii(
+            "tieengs tieesng tiseeng nguyeenx nguyeexn nguowif dduwowcj khuyeen ngoaij tuowis huowu giuowngf quyeenr giaays ",
+        );
+        assert_eq!(
+            h.text(),
+            "tiếng tiếng tiếng nguyễn nguyễn người được khuyên ngoại tưới hươu giường quyển giấy ",
+            "Complex diphthongs & free-order tones failed (underline={underline})"
+        );
+
+        // 6. Simple Telex: standalone `w` stays literal `w`, `uw`/`ow`/`aw` still transform
+        h.reset_hwnd("");
+        h.svc.state.borrow_mut().engine.config.method = InputMethod::SimpleTelex;
+        h.type_ascii("w web dduwowcj tieengs ");
+        assert_eq!(
+            h.text(),
+            "w web được tiếng ",
+            "Simple Telex diacritics failed (underline={underline})"
+        );
+
+        // 7. VNI all 10 tone/diacritic digits (`1..9, 0`) + double-tap undo (`11`, `66`, `99`)
+        h.reset_hwnd("");
+        h.svc.state.borrow_mut().engine.config.method = InputMethod::Vni;
+        h.svc.state.borrow_mut().engine.config.tone_style = ToneStyle::Modern;
+        h.type_ascii(
+            "ma1 ma2 ma3 ma4 ma5 ma10 a8 a6 e6 o6 o7 u7 d9 tie6ng1 nguo7i2 d9u7o7c5 ma11 a66 d99 ",
+        );
+        assert_eq!(
+            h.text(),
+            "má mà mả mã mạ ma ă â ê ô ơ ư đ tiếng người được ma1 a6 d9 ",
+            "VNI all 10 mark keys & undo failed (underline={underline})"
         );
     }
 }

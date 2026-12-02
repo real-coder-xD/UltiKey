@@ -27,11 +27,11 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW,
-    SendInput, VIRTUAL_KEY, VK_BACK,
-    VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
-    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT,
-    VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+    SendInput, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DIVIDE,
+    VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_OEM_1,
+    VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
+    VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_SUBTRACT, VK_TAB,
 };
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDocumentMgr,
@@ -391,10 +391,12 @@ fn is_standalone_modifier_vk(vk: u16) -> bool {
 }
 
 /// Keys remapped by Windows legacy Vietnamese layout `KBDVNTC.DLL` (`0x042A`):
-/// top row `0..9`, `-`, `=`, `[`, `]` (which would otherwise output `ăâêộ̀̉̃́đ₫ươ`).
+/// - Top row `0..9`, `-`, `=`, `[`, `]` (otherwise outputs `ăâêộ̀̉̃́đ₫ươ`)
+/// - Numpad `.` (`VK_DECIMAL = 0x6E`, next to `0` and `Enter` — otherwise outputs `,`)
 #[inline]
 fn is_kbdvntc_remapped_vk(vk: u16) -> bool {
     (0x30..=0x39).contains(&vk)
+        || vk == VK_DECIMAL.0
         || vk == VK_OEM_MINUS.0
         || vk == VK_OEM_PLUS.0
         || vk == VK_OEM_4.0
@@ -402,7 +404,7 @@ fn is_kbdvntc_remapped_vk(vk: u16) -> bool {
 }
 
 /// Pure deterministic US-QWERTY virtual-key decoder (independent of active Windows keyboard layout
-/// and immune to `KBDVNTC.DLL` dead-key / number-row remapping).
+/// and immune to `KBDVNTC.DLL` dead-key / number-row / numpad-decimal remapping).
 pub(crate) fn vk_to_us_qwerty_with_state(vk: u16, shift: bool, caps: bool) -> Option<char> {
     if (0x41..=0x5A).contains(&vk) {
         let base = (vk as u8) as char; // 'A'..='Z'
@@ -418,6 +420,16 @@ pub(crate) fn vk_to_us_qwerty_with_state(vk: u16, shift: bool, caps: bool) -> Op
         const SHIFTED: [char; 10] = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
         let idx = (vk - 0x30) as usize;
         return Some(if shift { SHIFTED[idx] } else { UNSHIFTED[idx] });
+    }
+
+    // Numpad decimal & arithmetic operators (shift/capslock invariant on US QWERTY)
+    match vk {
+        x if x == VK_DECIMAL.0 => return Some('.'),
+        x if x == VK_MULTIPLY.0 => return Some('*'),
+        x if x == VK_ADD.0 => return Some('+'),
+        x if x == VK_SUBTRACT.0 => return Some('-'),
+        x if x == VK_DIVIDE.0 => return Some('/'),
+        _ => {}
     }
 
     let pair = match vk {
@@ -1708,19 +1720,30 @@ mod tests {
         assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_6.0, true, false), Some('}'));
         assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_1.0, false, false), Some(';'));
         assert_eq!(vk_to_us_qwerty_with_state(VK_OEM_1.0, true, false), Some(':'));
+        // Numpad decimal (`.`) and arithmetic operators (Shift/CapsLock invariant)
+        assert_eq!(vk_to_us_qwerty_with_state(VK_DECIMAL.0, false, false), Some('.'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_DECIMAL.0, true, false), Some('.'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_DECIMAL.0, false, true), Some('.'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_MULTIPLY.0, false, false), Some('*'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_ADD.0, false, false), Some('+'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_SUBTRACT.0, false, false), Some('-'));
+        assert_eq!(vk_to_us_qwerty_with_state(VK_DIVIDE.0, false, false), Some('/'));
     }
 
     #[test]
-    fn kbdvntc_shield_covers_number_row_and_brackets() {
+    fn kbdvntc_shield_covers_number_row_brackets_and_numpad_decimal() {
         for vk in b'0'..=b'9' {
             assert!(is_kbdvntc_remapped_vk(vk as u16));
         }
+        assert!(is_kbdvntc_remapped_vk(VK_DECIMAL.0));
         assert!(is_kbdvntc_remapped_vk(VK_OEM_MINUS.0));
         assert!(is_kbdvntc_remapped_vk(VK_OEM_PLUS.0));
         assert!(is_kbdvntc_remapped_vk(VK_OEM_4.0));
         assert!(is_kbdvntc_remapped_vk(VK_OEM_6.0));
         assert!(!is_kbdvntc_remapped_vk(b'A' as u16));
         assert!(!is_kbdvntc_remapped_vk(VK_SPACE.0));
+        assert!(!is_kbdvntc_remapped_vk(VK_OEM_COMMA.0));
+        assert!(!is_kbdvntc_remapped_vk(VK_OEM_PERIOD.0));
     }
 
     #[test]
