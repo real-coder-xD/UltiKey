@@ -840,6 +840,8 @@ impl TsfHarness {
             st.engine.config = st.app_cfg.to_engine_config(Some(host_exe));
             st.client_id = tid;
             st.thread_mgr = Some(tm.clone());
+            st.slot.borrow_mut().display_attr_atom =
+                crate::display_attr::register_display_attribute_atom();
             // Prevent reload_config_if_changed from overwriting test config from disk during tests
             st.last_cfg_check = Instant::now() + Duration::from_secs(3600);
         }
@@ -1771,4 +1773,279 @@ fn vietnamese_diacritics_and_tone_marks_full_suite() {
             "VNI all 10 mark keys & undo failed (underline={underline})"
         );
     }
+}
+
+#[test]
+fn visual_underline_on_vs_off_richedit50w_pixel_and_hot_reload_probe() {
+    use crate::guid::GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION,
+        FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, SelectObject,
+    };
+    use windows::Win32::UI::TextServices::{
+        GUID_PROP_ATTRIBUTE, TF_ATTR_INPUT, TF_DISPLAYATTRIBUTE, TF_LS_DOT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::WM_SETFONT;
+
+    let _guard = super::tests::TEST_COM_LOCK.lock().unwrap();
+
+    const WM_PRINT: u32 = 0x0317;
+    const PRF_CLIENT: isize = 0x04;
+    const PRF_ERASEBKGND: isize = 0x08;
+
+    #[implement(ITfEditSession)]
+    struct ReadDisplayAttrSession {
+        context: ITfContext,
+        out_atom: Rc<RefCell<Option<i32>>>,
+    }
+
+    impl ITfEditSession_Impl for ReadDisplayAttrSession_Impl {
+        fn DoEditSession(&self, ec: u32) -> Result<()> {
+            let sr = unsafe { self.context.GetStart(ec)? };
+            let er = unsafe { self.context.GetEnd(ec)? };
+            unsafe {
+                sr.ShiftEndToRange(ec, &er, TF_ANCHOR_END)?;
+                if let Ok(prop) = self.context.GetProperty(&GUID_PROP_ATTRIBUTE) {
+                    let mut enum_r = None;
+                    if prop.EnumRanges(ec, &mut enum_r, &sr).is_ok()
+                        && let Some(enum_r) = enum_r
+                    {
+                        loop {
+                            let mut ranges = [None];
+                            let mut fetched = 0u32;
+                            if enum_r.Next(&mut ranges, &mut fetched).is_err() || fetched == 0 {
+                                break;
+                            }
+                            if let Some(r) = ranges[0].take()
+                                && let Ok(val) = prop.GetValue(ec, &r)
+                                && !val.is_empty()
+                                && let Ok(atom) = i32::try_from(&val)
+                            {
+                                *self.out_atom.borrow_mut() = Some(atom);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let read_display_attr = |ctx: &ITfContext, tid: u32| -> Option<i32> {
+        let out = Rc::new(RefCell::new(None));
+        let sess: ITfEditSession = ReadDisplayAttrSession {
+            context: ctx.clone(),
+            out_atom: out.clone(),
+        }
+        .into();
+        let _ = unsafe { ctx.RequestEditSession(tid, &sess, TF_ES_SYNC | TF_ES_READ) };
+        let val = *out.borrow();
+        drop(sess);
+        val
+    };
+
+    let render_richedit = |underline: bool| -> (String, usize, Option<i32>, Option<i32>, Vec<u8>, i32, i32) {
+        let h = TsfHarness::new_richedit50w("", underline);
+        let hwnd = h.child_hwnd.unwrap();
+
+        // Verify ITfDisplayAttributeProvider COM interface exposes TF_LS_DOT + TF_ATTR_INPUT
+        let prov: ITfDisplayAttributeProvider =
+            ComObjectInterface::<ITfDisplayAttributeProvider>::as_interface_ref(&*h.svc).to_owned();
+        let info = unsafe { prov.GetDisplayAttributeInfo(&GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT) }
+            .expect("GetDisplayAttributeInfo must succeed");
+        let mut da = TF_DISPLAYATTRIBUTE::default();
+        unsafe {
+            info.GetAttributeInfo(&mut da).expect("GetAttributeInfo");
+        }
+        assert_eq!(da.lsStyle, TF_LS_DOT);
+        assert_eq!(da.bAttr, TF_ATTR_INPUT);
+        let enum_da = unsafe { prov.EnumDisplayAttributeInfo() }.expect("EnumDisplayAttributeInfo");
+        let mut items = [None];
+        let mut fetched = 0u32;
+        assert!(unsafe { enum_da.Next(&mut items, &mut fetched) }.is_ok());
+        assert_eq!(fetched, 1);
+        assert!(items[0].is_some());
+
+        let font_name = wide_nul("Segoe UI");
+        let hfont = unsafe {
+            CreateFontW(
+                -36,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(1),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5), // CLEARTYPE_QUALITY
+                0,
+                PCWSTR(font_name.as_ptr()),
+            )
+        };
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(hfont.0 as usize)), Some(LPARAM(1)));
+        }
+        pump_messages();
+
+        // Type `tieengs` and STOP mid-word (before Space!) to inspect live composition underline
+        h.type_ascii("tieengs");
+        let text = h.text();
+        let open_comps = h.open_compositions();
+        let atom_mid_word = read_display_attr(&h.context, h.tid);
+
+        let (w, ht) = (320i32, 90i32);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -ht, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        let hbmp = unsafe {
+            CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection")
+        };
+        let old = unsafe { SelectObject(hdc, hbmp.into()) };
+        let slice = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (w * ht * 4) as usize) };
+        slice.fill(255);
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_PRINT,
+                Some(WPARAM(hdc.0 as usize)),
+                Some(LPARAM(PRF_CLIENT | PRF_ERASEBKGND)),
+            );
+        }
+        let pixels = slice.to_vec();
+        unsafe {
+            SelectObject(hdc, old);
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc);
+            let _ = DeleteObject(hfont.into());
+        }
+
+        // Now press Space to commit -> display attribute & composition MUST be cleared!
+        h.type_ascii(" ");
+        let atom_after_commit = read_display_attr(&h.context, h.tid);
+        assert_eq!(h.open_compositions(), 0);
+        (text, open_comps, atom_mid_word, atom_after_commit, pixels, w, ht)
+    };
+
+    let (t_on, comps_on, attr_on_mid, attr_on_after, px_on, w, ht) = render_richedit(true);
+    let (t_off, comps_off, attr_off_mid, attr_off_after, px_off, _, _) = render_richedit(false);
+
+    if let Ok(dir) = std::env::var("ULTIKEY_DUMP_VISUAL_DIR") {
+        let save_bmp = |name: &str, px: &[u8]| {
+            let path = std::path::Path::new(&dir).join(name);
+            let file_size = 54 + px.len() as u32;
+            let mut bmp = Vec::with_capacity(file_size as usize);
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&file_size.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&54u32.to_le_bytes());
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&w.to_le_bytes());
+            bmp.extend_from_slice(&(-ht).to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&32u16.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&(px.len() as u32).to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(px);
+            let _ = std::fs::write(path, bmp);
+        };
+        save_bmp("richedit_underline_on.bmp", &px_on);
+        save_bmp("richedit_underline_off.bmp", &px_off);
+    }
+
+    eprintln!(
+        "[VISUAL RICHEDIT] ON : text={t_on:?} open_comps={comps_on} attr_mid={attr_on_mid:?} attr_after_commit={attr_on_after:?}"
+    );
+    eprintln!(
+        "[VISUAL RICHEDIT] OFF: text={t_off:?} open_comps={comps_off} attr_mid={attr_off_mid:?} attr_after_commit={attr_off_after:?}"
+    );
+
+    assert_eq!(t_on, "tiếng");
+    assert_eq!(t_off, "tiếng");
+    assert!(comps_on >= 1, "underline=true must keep an active ITfComposition");
+    assert!(
+        attr_on_mid.is_some(),
+        "underline=true must set GUID_PROP_ATTRIBUTE (TF_LS_DOT) on the composing range"
+    );
+    assert_eq!(
+        attr_on_after, None,
+        "GUID_PROP_ATTRIBUTE must be cleared cleanly after committing the word"
+    );
+    assert_eq!(comps_off, 0, "underline=false must leave ZERO active ITfComposition");
+    assert_eq!(
+        attr_off_mid, None,
+        "underline=false must NEVER set GUID_PROP_ATTRIBUTE while typing"
+    );
+    assert_eq!(attr_off_after, None);
+
+    // Verify live disk config hot-reload toggling composition_underline true -> false -> true
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "ultikey_tsf_underline_hotreload_{}.json",
+        std::process::id()
+    ));
+    let mut cfg = AppConfig {
+        composition_underline: true,
+        ..Default::default()
+    };
+    cfg.save(&tmp_cfg).expect("save temp config true");
+
+    let h = TsfHarness::new_tsf_native(false);
+    {
+        let mut st = h.svc.state.borrow_mut();
+        st.cfg_path = tmp_cfg.clone();
+        st.cfg_mtime = None;
+        st.last_cfg_check = Instant::now() - Duration::from_secs(1);
+    }
+    h.svc.reload_config_if_changed();
+    assert!(
+        h.svc.state.borrow().app_cfg.composition_underline,
+        "hot-reload must pick up composition_underline=true from disk"
+    );
+    h.type_ascii("tieengs");
+    assert!(h.open_compositions() >= 1);
+    assert!(read_display_attr(&h.context, h.tid).is_some());
+    h.type_ascii(" ");
+    assert_eq!(h.open_compositions(), 0);
+    assert_eq!(read_display_attr(&h.context, h.tid), None);
+
+    // Flip to false on disk (ensure mtime advances)
+    std::thread::sleep(Duration::from_millis(20));
+    cfg.composition_underline = false;
+    cfg.save(&tmp_cfg).expect("save temp config false");
+    {
+        let mut st = h.svc.state.borrow_mut();
+        st.cfg_mtime = None;
+        st.last_cfg_check = Instant::now() - Duration::from_secs(1);
+    }
+    h.svc.reload_config_if_changed();
+    assert!(
+        !h.svc.state.borrow().app_cfg.composition_underline,
+        "hot-reload must pick up composition_underline=false from disk"
+    );
+    h.type_ascii("vieetj");
+    assert_eq!(h.open_compositions(), 0);
+    assert_eq!(read_display_attr(&h.context, h.tid), None);
+    h.type_ascii(" ");
+    assert_eq!(h.text(), "tiếng việt ");
+    let _ = std::fs::remove_file(&tmp_cfg);
 }

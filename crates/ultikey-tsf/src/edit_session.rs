@@ -3,11 +3,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
-    INSERT_TEXT_AT_SELECTION_FLAGS, ITfComposition, ITfCompositionSink, ITfContext,
-    ITfContextComposition, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfRange,
-    TF_AE_NONE, TF_ANCHOR_END, TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION,
+    GUID_PROP_ATTRIBUTE, INSERT_TEXT_AT_SELECTION_FLAGS, ITfComposition, ITfCompositionSink,
+    ITfContext, ITfContextComposition, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection,
+    ITfRange, TF_AE_NONE, TF_ANCHOR_END, TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION,
     TF_SELECTIONSTYLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -285,6 +286,8 @@ pub struct CompositionSlot {
     /// When no-underline edits target a classic Win32 `Edit` control (Notepad/Explorer CUAS),
     /// pins the exact HWND so blur commits never modify a newly focused control.
     pub direct_edit_hwnd: Option<isize>,
+    /// Cached TSF `TfGuidAtom` for `GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT` (dotted underline).
+    pub display_attr_atom: Option<u32>,
 }
 
 impl CompositionSlot {
@@ -293,6 +296,7 @@ impl CompositionSlot {
             composition: None,
             direct_text: String::new(),
             direct_edit_hwnd: None,
+            display_attr_atom: None,
         }
     }
 
@@ -460,6 +464,26 @@ impl UltiKeyEditSession_Impl {
         Ok(comp)
     }
 
+    fn apply_composition_underline_attr(&self, ec: u32, range: &ITfRange) {
+        let Some(atom) = self.slot.borrow().display_attr_atom else {
+            return;
+        };
+        if let Ok(prop) = unsafe { self.context.GetProperty(&GUID_PROP_ATTRIBUTE) } {
+            let var = VARIANT::from(atom as i32);
+            unsafe {
+                let _ = prop.SetValue(ec, range, &var);
+            }
+        }
+    }
+
+    fn clear_composition_underline_attr(&self, ec: u32, range: &ITfRange) {
+        if let Ok(prop) = unsafe { self.context.GetProperty(&GUID_PROP_ATTRIBUTE) } {
+            unsafe {
+                let _ = prop.Clear(ec, range);
+            }
+        }
+    }
+
     fn set_caret_at_range_end(&self, ec: u32, range: &ITfRange) -> Result<()> {
         let caret_range = unsafe { range.Clone()? };
         unsafe {
@@ -621,6 +645,7 @@ impl UltiKeyEditSession_Impl {
             unsafe {
                 range.SetText(ec, 0, &wide)?;
             }
+            self.apply_composition_underline_attr(ec, &range);
             return self.set_caret_at_range_end(ec, &range);
         }
 
@@ -668,6 +693,7 @@ impl UltiKeyEditSession_Impl {
                 unsafe {
                     range.SetText(ec, 0, &wide)?;
                 }
+                self.clear_composition_underline_attr(ec, &range);
                 self.set_caret_at_range_end(ec, &range)
             })();
             // Always end the composition even if SetText/SetSelection failed so no orphaned
@@ -709,6 +735,9 @@ impl UltiKeyEditSession_Impl {
             slot.composition.take()
         };
         if let Some(comp) = comp_opt {
+            if let Ok(range) = unsafe { comp.GetRange() } {
+                self.clear_composition_underline_attr(ec, &range);
+            }
             unsafe {
                 comp.EndComposition(ec)?;
             }
@@ -742,6 +771,7 @@ impl UltiKeyEditSession_Impl {
         };
         if let Some(comp) = comp_opt {
             if let Ok(range) = unsafe { comp.GetRange() } {
+                self.clear_composition_underline_attr(ec, &range);
                 unsafe {
                     let _ = range.SetText(ec, 0, &[]);
                 }
@@ -878,6 +908,7 @@ impl UltiKeyEditSession_Impl {
                 unsafe {
                     range.SetText(ec, 0, &wide)?;
                 }
+                self.apply_composition_underline_attr(ec, &range);
                 self.set_caret_at_range_end(ec, &range)?;
                 *applied.borrow_mut() = true;
             }
@@ -891,6 +922,9 @@ impl UltiKeyEditSession_Impl {
             let comp_range = unsafe { comp.GetRange()? };
             unsafe {
                 comp_range.SetText(ec, 0, &wide)?;
+            }
+            if underline {
+                self.apply_composition_underline_attr(ec, &comp_range);
             }
             self.set_caret_at_range_end(ec, &comp_range)
         })();

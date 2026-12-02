@@ -1,12 +1,15 @@
 // Rust | crates/ultikey-tsf/src/text_service.rs | Standalone zero-daemon Windows TSF Vietnamese IME
 
+use crate::display_attr::{
+    UltiKeyDisplayAttributeInfo, UltiKeyEnumDisplayAttributeInfo, register_display_attribute_atom,
+};
 use crate::edit_session::{
     CompositionSlot, EditOp, UltiKeyEditSession, clear_focused_win32_edit_selection,
     win32_edit_has_selection,
 };
 #[cfg(test)]
 use crate::edit_session::{clear_win32_edit_selection_for_hwnd, is_win32_edit_hwnd};
-use crate::guid::GUID_PRESERVEDKEY_ALT_Z;
+use crate::guid::{GUID_PRESERVEDKEY_ALT_Z, GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT};
 use std::cell::RefCell;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -17,7 +20,7 @@ use ultikey_core::app_memory::{default_app_states_path, get_app_state, set_app_s
 use ultikey_core::config::{AppConfig, AppToggleHotkey, MacroContext};
 use ultikey_core::logger::{LogLevel, extract_panic_message, log_line};
 use ultikey_core::{InputMethod, TypingEngine};
-use windows::Win32::Foundation::{HGLOBAL, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, HGLOBAL, LPARAM, WPARAM};
 #[cfg(test)]
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
@@ -34,12 +37,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_SUBTRACT, VK_TAB,
 };
 use windows::Win32::UI::TextServices::{
-    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDocumentMgr,
-    ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor,
-    ITfTextInputProcessor_Impl, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
-    ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TF_CONTEXT_EDIT_CONTEXT_FLAGS,
-    TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE, TF_MOD_ALT, TF_MOD_CONTROL,
-    TF_MOD_SHIFT, TF_PRESERVEDKEY, TS_SD_READONLY,
+    IEnumTfDisplayAttributeInfo, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl,
+    ITfContext, ITfDisplayAttributeInfo, ITfDisplayAttributeProvider,
+    ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfKeyEventSink, ITfKeyEventSink_Impl,
+    ITfKeystrokeMgr, ITfSource, ITfTextInputProcessor, ITfTextInputProcessor_Impl,
+    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
+    ITfThreadMgrEventSink_Impl, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_ES_READ, TF_ES_READWRITE,
+    TF_ES_SYNC, TF_INVALID_COOKIE, TF_MOD_ALT, TF_MOD_CONTROL, TF_MOD_SHIFT, TF_PRESERVEDKEY,
+    TS_SD_READONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, PostMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
@@ -536,7 +541,8 @@ impl Default for ServiceState {
     ITfTextInputProcessor,
     ITfThreadMgrEventSink,
     ITfKeyEventSink,
-    ITfCompositionSink
+    ITfCompositionSink,
+    ITfDisplayAttributeProvider
 )]
 pub struct UltiKeyTextService {
     state: RefCell<ServiceState>,
@@ -1366,6 +1372,9 @@ impl UltiKeyTextService_Impl {
             let mut st = self.state.borrow_mut();
             st.thread_mgr = Some(tm.clone());
             st.client_id = tid;
+            if st.slot.borrow().display_attr_atom.is_none() {
+                st.slot.borrow_mut().display_attr_atom = register_display_attribute_atom();
+            }
         }
 
         if let Ok(source) = tm.cast::<ITfSource>() {
@@ -1689,6 +1698,25 @@ impl ITfCompositionSink_Impl for UltiKeyTextService_Impl {
             }
             Ok(())
         })
+    }
+}
+
+impl ITfDisplayAttributeProvider_Impl for UltiKeyTextService_Impl {
+    fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
+        Ok(UltiKeyEnumDisplayAttributeInfo::create(0))
+    }
+
+    fn GetDisplayAttributeInfo(
+        &self,
+        guid: *const windows_core::GUID,
+    ) -> Result<ITfDisplayAttributeInfo> {
+        if guid.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        if unsafe { *guid } == GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT {
+            return Ok(UltiKeyDisplayAttributeInfo::create());
+        }
+        Err(E_INVALIDARG.into())
     }
 }
 

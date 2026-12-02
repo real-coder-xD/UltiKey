@@ -11,6 +11,10 @@ pub const GUID_ULTIKEY_PROFILE: GUID = GUID::from_u128(0xB9E47A10_6C21_4F3A_9D82
 /// TSF Preserved Key GUID for `Alt+Z` per-app Vietnamese/English toggle (`{B9E47A10-6C21-4F3A-9D82-1A4E55F80C03}`)
 pub const GUID_PRESERVEDKEY_ALT_Z: GUID = GUID::from_u128(0xB9E47A10_6C21_4F3A_9D82_1A4E55F80C03);
 
+/// TSF Display Attribute GUID for composing-word dotted underline (`{B9E47A10-6C21-4F3A-9D82-1A4E55F80C04}`)
+pub const GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT: GUID =
+    GUID::from_u128(0xB9E47A10_6C21_4F3A_9D82_1A4E55F80C04);
+
 /// Vietnamese (Vietnam) LANGID = 0x042A
 pub const LANGID_VIETNAMESE: u16 = 0x042A;
 

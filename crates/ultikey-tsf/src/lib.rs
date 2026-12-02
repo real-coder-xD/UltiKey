@@ -1,5 +1,6 @@
 // Rust | crates/ultikey-tsf/src/lib.rs | COM DLL entrypoints & IClassFactory for ultikey_tsf.dll
 
+mod display_attr;
 mod edit_session;
 mod guid;
 mod register;
