@@ -1659,6 +1659,18 @@ fn kbdvntc_live_windows_layout_diff_and_numpad_punctuation_suite() {
             "chào, bạn. khoẻ; 'ok' `1` a-b=c [x] /y \\z ",
             "All ASCII punctuation keys failed (underline={underline})"
         );
+
+        // 2h. Numpad digits (`VK_NUMPAD0..9`) arm digit-attached code passthrough (`0xdead`, `100ms`)
+        h.reset_hwnd("");
+        assert!(!h.send_vk(0x60)); // VK_NUMPAD0
+        let hwnd = h.child_hwnd.unwrap();
+        flush_utf16_to_edit_hwnd(hwnd, &['0' as u16]);
+        h.type_ascii("xdead ");
+        assert_eq!(
+            h.text(),
+            "0xdead ",
+            "Numpad 0 + hex token must stay raw ASCII (underline={underline})"
+        );
     }
 }
 

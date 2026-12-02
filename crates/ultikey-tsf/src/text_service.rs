@@ -1606,6 +1606,10 @@ impl ITfKeyEventSink_Impl for UltiKeyTextService_Impl {
                         let mut st = self.state.borrow_mut();
                         if vk == VK_SPACE.0 {
                             st.engine.commit_with_boundary(' ');
+                        } else if (0x60..=0x69).contains(&vk) {
+                            // Numpad 0..9: update digit-attached context (`0xDEAD`, `100ms`) without eating the key.
+                            let digit = (b'0' + (vk - 0x60) as u8) as char;
+                            st.engine.commit_with_boundary(digit);
                         } else if let Some(ch) = vk_to_us_qwerty(vk) {
                             st.engine.commit_with_boundary(ch);
                         } else {

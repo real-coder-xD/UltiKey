@@ -133,6 +133,13 @@ pub fn is_plausible_vietnamese(
     {
         return false;
     }
+    // `qu` already includes the labiovelar glide `/w/`, so `quu` / `quư` never exist in Vietnamese.
+    if initial == "qu"
+        && matches!(first_v, BaseVowel::U | BaseVowel::UHorn)
+        && has_vietnamese_mark
+    {
+        return false;
+    }
 
     // Short vowels ă, â require a coda in completed Vietnamese syllables
     // (only bare standalone `ă`/`â` with no initial and no tone is allowed for typing the letter itself).

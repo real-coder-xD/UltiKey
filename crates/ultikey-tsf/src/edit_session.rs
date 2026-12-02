@@ -723,6 +723,7 @@ impl UltiKeyEditSession_Impl {
         {
             return Ok(());
         }
+        self.clear_non_empty_selection(ec);
         let insert_at_sel: ITfInsertAtSelection = self.context.cast()?;
         let range = unsafe {
             insert_at_sel.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &wide)?

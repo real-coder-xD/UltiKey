@@ -169,6 +169,10 @@ pub struct TypingEngine {
     /// True when user explicitly double-tapped a trigger key to undo a mark/tone
     /// (keeps undone `cells` without re-triggering transforms or duplicating the undo key).
     undo_locked: bool,
+    /// Records `(undone_key_lower, raw_len_at_undo)` when `undo_locked` is entered so natural
+    /// multi-syllable English words with double `ss`/`ff`/`rr`/`dd` followed by a vowel/`l`
+    /// (`messenger`, `buffering`, `bosses`, `baffled`, `daddy`) restore cleanly without dropping a letter.
+    undo_trigger: Option<(char, usize)>,
     /// Tracks whether `ư` in the current syllable came from standalone Telex `w` (so `ww` -> `w`).
     standalone_w_idx: Option<usize>,
     /// Tracks whether any Vietnamese transformation (tone, circumflex, breve, horn, đ) happened.
@@ -193,6 +197,7 @@ impl TypingEngine {
             tone: Tone::None,
             restored_raw: false,
             undo_locked: false,
+            undo_trigger: None,
             standalone_w_idx: None,
             has_mark: false,
             code_passthrough: false,
@@ -209,6 +214,7 @@ impl TypingEngine {
         self.tone = Tone::None;
         self.restored_raw = false;
         self.undo_locked = false;
+        self.undo_trigger = None;
         self.standalone_w_idx = None;
         self.has_mark = false;
     }
@@ -231,6 +237,10 @@ impl TypingEngine {
         self.undo_locked = true;
         self.restored_raw = false;
         self.standalone_w_idx = None;
+        self.undo_trigger = self
+            .raw
+            .last()
+            .map(|c| (c.to_ascii_lowercase(), self.raw.len()));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -351,12 +361,45 @@ impl TypingEngine {
                 }
                 let plain = base.plain_ascii();
                 self.raw.push(if upper { plain.to_ascii_uppercase() } else { plain });
+                let push_case = |raw: &mut Vec<char>, lc: char, up: bool| {
+                    raw.push(if up { lc.to_ascii_uppercase() } else { lc });
+                };
                 match base {
-                    BaseVowel::ABreve => self.raw.push(if is_vni { '8' } else { 'w' }),
-                    BaseVowel::ACirc => self.raw.push(if is_vni { '6' } else { 'a' }),
-                    BaseVowel::ECirc => self.raw.push(if is_vni { '6' } else { 'e' }),
-                    BaseVowel::OCirc => self.raw.push(if is_vni { '6' } else { 'o' }),
-                    BaseVowel::OHorn | BaseVowel::UHorn => self.raw.push(if is_vni { '7' } else { 'w' }),
+                    BaseVowel::ABreve => {
+                        if is_vni {
+                            self.raw.push('8');
+                        } else {
+                            push_case(&mut self.raw, 'w', upper);
+                        }
+                    }
+                    BaseVowel::ACirc => {
+                        if is_vni {
+                            self.raw.push('6');
+                        } else {
+                            push_case(&mut self.raw, 'a', upper);
+                        }
+                    }
+                    BaseVowel::ECirc => {
+                        if is_vni {
+                            self.raw.push('6');
+                        } else {
+                            push_case(&mut self.raw, 'e', upper);
+                        }
+                    }
+                    BaseVowel::OCirc => {
+                        if is_vni {
+                            self.raw.push('6');
+                        } else {
+                            push_case(&mut self.raw, 'o', upper);
+                        }
+                    }
+                    BaseVowel::OHorn | BaseVowel::UHorn => {
+                        if is_vni {
+                            self.raw.push('7');
+                        } else {
+                            push_case(&mut self.raw, 'w', upper);
+                        }
+                    }
                     _ => {}
                 }
             } else {
@@ -364,6 +407,7 @@ impl TypingEngine {
             }
         }
         if self.tone != Tone::None {
+            let all_upper = !self.cells.is_empty() && self.cells.iter().all(|c| c.upper);
             let tone_key = if is_vni {
                 match self.tone {
                     Tone::Acute => '1',
@@ -374,13 +418,18 @@ impl TypingEngine {
                     Tone::None => unreachable!(),
                 }
             } else {
-                match self.tone {
+                let lc = match self.tone {
                     Tone::Acute => 's',
                     Tone::Grave => 'f',
                     Tone::Hook => 'r',
                     Tone::Tilde => 'x',
                     Tone::DotBelow => 'j',
                     Tone::None => unreachable!(),
+                };
+                if all_upper {
+                    lc.to_ascii_uppercase()
+                } else {
+                    lc
                 }
             };
             self.raw.push(tone_key);
@@ -431,6 +480,24 @@ impl TypingEngine {
                     let cells_str = self.render_cells();
                     if is_english_override(&raw_str) && !is_english_override(&cells_str) {
                         self.restored_raw = true;
+                    } else if self.config.auto_restore_english
+                        && !is_english_override(&cells_str)
+                        && let Some((undone_k, undo_pos)) = self.undo_trigger
+                        && matches!(undone_k, 's' | 'f' | 'r' | 'd')
+                        && let Some(&next_ch) = self.raw.get(undo_pos)
+                    {
+                        // Natural English double consonant (`ss`, `ff`, `rr`, `dd` — NOT triple
+                        // `ddd`!) followed by a vowel or `l` (`messenger`, `buffering`, `buffered`,
+                        // `bosses`, `baffled`, `daddy`, `mossy`, `sassy`, `offering`, `carrying`).
+                        let is_triple = undo_pos >= 3
+                            && self.raw[undo_pos - 1].eq_ignore_ascii_case(&undone_k)
+                            && self.raw[undo_pos - 2].eq_ignore_ascii_case(&undone_k)
+                            && self.raw[undo_pos - 3].eq_ignore_ascii_case(&undone_k);
+                        let next_lc = next_ch.to_ascii_lowercase();
+                        if !is_triple && matches!(next_lc, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'l')
+                        {
+                            self.restored_raw = true;
+                        }
                     }
                 }
             } else if self.has_mark {
@@ -971,11 +1038,25 @@ impl TypingEngine {
         }
 
         // Find matching vowel in the nucleus (prefer rightmost)
-        for &idx in vowel_indices.iter().rev() {
+        for (vpos, &idx) in vowel_indices.iter().enumerate().rev() {
             if let Some((base, _, upper)) = decompose_vowel(self.cells[idx].ch) {
-                if base == plain_base || (target_ascii == 'a' && base == BaseVowel::ABreve)
+                if base == plain_base
+                    || (target_ascii == 'a' && base == BaseVowel::ABreve)
                     || (target_ascii == 'o' && base == BaseVowel::OHorn)
                 {
+                    // Live correction `ươ` -> `uô` (e.g. `thuowno` / `thuo7n6` -> `thuôn`):
+                    // when changing `ơ` to `ô`, un-horn the preceding `ư` back to `u`.
+                    if target_ascii == 'o'
+                        && base == BaseVowel::OHorn
+                        && vpos > 0
+                    {
+                        let prev_idx = vowel_indices[vpos - 1];
+                        if let Some((BaseVowel::UHorn, _, prev_upper)) =
+                            decompose_vowel(self.cells[prev_idx].ch)
+                        {
+                            self.cells[prev_idx].ch = BaseVowel::U.compose(Tone::None, prev_upper);
+                        }
+                    }
                     self.cells[idx].ch = circ_base.compose(Tone::None, upper);
                     self.has_mark = true;
                     return true;
@@ -1153,10 +1234,15 @@ impl TypingEngine {
         if self.apply_breve_only(raw_ch) {
             return true;
         }
-        // Telex standalone `w` -> `ư` (e.g., `w` -> `ư`, `tw` -> `tư`, `nhw` -> `như`)
+        // Telex standalone `w` -> `ư` (e.g., `w` -> `ư`, `tw` -> `tư`, `nhw` -> `như`).
+        // Exclude `qu` because `quư` does not exist in Vietnamese (`quw` stays `quw`).
         if allow_standalone_u_horn {
             let parts = self.parse_parts();
-            if parts.vowels().is_empty() && parts.coda().is_empty() && is_valid_initial(parts.initial()) {
+            if parts.vowels().is_empty()
+                && parts.coda().is_empty()
+                && parts.initial() != "qu"
+                && is_valid_initial(parts.initial())
+            {
                 let upper = raw_ch.is_uppercase();
                 let idx = self.cells.len();
                 self.cells.push(CharCell {
