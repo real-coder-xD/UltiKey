@@ -1,19 +1,290 @@
-// Rust | crates/ultikey-tsf/src/edit_session.rs | Minimal zero-overhead TSF ITfEditSession
+// Rust | crates/ultikey-tsf/src/edit_session.rs | Minimal zero-overhead TSF ITfEditSession + Win32 Edit CUAS support
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
     INSERT_TEXT_AT_SELECTION_FLAGS, ITfComposition, ITfCompositionSink, ITfContext,
     ITfContextComposition, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfRange,
     TF_AE_NONE, TF_ANCHOR_END, TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION,
     TF_SELECTIONSTYLE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetClassNameW, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, IsChild,
+    IsWindow, SendMessageW,
+};
 use windows_core::{BOOL, Interface, Result, implement};
+
+const EM_GETSEL: u32 = 0x00B0;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_LINEINDEX: u32 = 0x00BB;
+const EM_REPLACESEL: u32 = 0x00C2;
+const EM_GETLINE: u32 = 0x00C4;
+const EM_LINEFROMCHAR: u32 = 0x00C9;
+const ES_PASSWORD: u32 = 0x0020;
+const ES_READONLY: u32 = 0x0800;
+
+/// Maximum UTF-16 buffer read via `EM_GETLINE` in O(1) per keystroke.
+const WIN32_EDIT_LINE_CAP: usize = 4096;
+/// Safety cap for full-text fallback when editing a single line longer than `WIN32_EDIT_LINE_CAP`.
+const WIN32_EDIT_FULL_CAP: usize = 262_144;
+
+pub(crate) fn is_win32_edit_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut cls = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    if !(len == 4 && String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Edit")) {
+        return false;
+    }
+    // Never treat read-only Win32 Edit controls (e.g. Explorer Properties Location box) as editable.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    (style & ES_READONLY) == 0
+}
+
+pub(crate) fn is_win32_edit_password(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    (style & ES_PASSWORD) != 0
+}
+
+pub(crate) fn win32_edit_get_sel(hwnd: HWND) -> (u32, u32) {
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+    }
+    (start, end)
+}
+
+pub(crate) fn win32_edit_has_selection(hwnd: HWND) -> bool {
+    if !is_win32_edit_hwnd(hwnd) {
+        return false;
+    }
+    let (start, end) = win32_edit_get_sel(hwnd);
+    start != end
+}
+
+/// Clear any active blue highlight selection in a classic Win32 `Edit` control (e.g. File
+/// Explorer F2 rename, New Folder, Save As dialog) BEFORE CUAS starts an IME composition.
+/// Under CUAS (`msctf.dll`), `ITextStoreACP` does not expose pre-existing `Edit` text, so
+/// starting a composition over a highlighted word can otherwise keep the old text selected next
+/// to the new composition (`Zalo [Alo]Alo`).
+pub(crate) fn clear_win32_edit_selection_for_hwnd(hwnd: HWND) -> bool {
+    if !win32_edit_has_selection(hwnd) {
+        return false;
+    }
+    const EMPTY_WIDE: [u16; 1] = [0];
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_REPLACESEL,
+            Some(WPARAM(1)), // canUndo = TRUE
+            Some(LPARAM(EMPTY_WIDE.as_ptr() as isize)),
+        );
+    }
+    true
+}
+
+pub(crate) fn clear_focused_win32_edit_selection() -> bool {
+    let focus = unsafe { GetFocus() };
+    clear_win32_edit_selection_for_hwnd(focus)
+}
+
+/// Read up to `max_u16` UTF-16 code units immediately before a collapsed caret in a classic
+/// Win32 `Edit` control (Windows 10 Notepad, Explorer Rename/Address/Search/Save As/Run).
+/// Returns `None` if the selection is non-empty or the control cannot be queried safely.
+pub(crate) fn win32_edit_text_before_caret(hwnd: HWND, max_u16: usize) -> Option<Vec<u16>> {
+    if !is_win32_edit_hwnd(hwnd) {
+        return None;
+    }
+    let (start, end) = win32_edit_get_sel(hwnd);
+    if start != end {
+        return None;
+    }
+    let caret = start as usize;
+    if caret == 0 || max_u16 == 0 {
+        return Some(Vec::new());
+    }
+
+    // O(1) current-line query via EM_LINEFROMCHAR + EM_LINEINDEX + EM_GETLINE so large
+    // multi-megabyte Notepad files never copy the full buffer on each keystroke.
+    let line = unsafe {
+        SendMessageW(
+            hwnd,
+            EM_LINEFROMCHAR,
+            Some(WPARAM(caret)),
+            Some(LPARAM(0)),
+        )
+        .0
+    };
+    if line >= 0 {
+        let line_start = unsafe {
+            SendMessageW(
+                hwnd,
+                EM_LINEINDEX,
+                Some(WPARAM(line as usize)),
+                Some(LPARAM(0)),
+            )
+            .0
+        };
+        if line_start >= 0 && (line_start as usize) <= caret {
+            let col = caret - (line_start as usize);
+            if col == 0 {
+                return Some(Vec::new());
+            }
+            if col <= WIN32_EDIT_LINE_CAP {
+                let mut line_buf = vec![0u16; WIN32_EDIT_LINE_CAP];
+                line_buf[0] = WIN32_EDIT_LINE_CAP as u16;
+                let copied = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        EM_GETLINE,
+                        Some(WPARAM(line as usize)),
+                        Some(LPARAM(line_buf.as_mut_ptr() as isize)),
+                    )
+                    .0
+                } as usize;
+                let avail = copied.min(line_buf.len());
+                if col <= avail {
+                    let from = col.saturating_sub(max_u16);
+                    return Some(line_buf[from..col].to_vec());
+                }
+            }
+        }
+    }
+
+    // Fallback for single lines exceeding WIN32_EDIT_LINE_CAP (bounded to avoid huge allocations)
+    let total_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if total_len <= 0 || (total_len as usize) > WIN32_EDIT_FULL_CAP {
+        return None;
+    }
+    let mut full = vec![0u16; (total_len as usize) + 1];
+    let got = unsafe { GetWindowTextW(hwnd, &mut full) } as usize;
+    if caret > got {
+        return None;
+    }
+    let from = caret.saturating_sub(max_u16);
+    Some(full[from..caret].to_vec())
+}
+
+/// Atomically replace `delete_utf16_len` UTF-16 code units before the caret in a classic Win32
+/// `Edit` control with `insert_u16` (zero underline, zero CUAS `ITextStoreACP` store limitation,
+/// full Ctrl+Z undo support).
+pub(crate) fn win32_edit_replace_suffix(
+    hwnd: HWND,
+    delete_utf16_len: i32,
+    insert_u16: &[u16],
+    clear_sel_before_insert: bool,
+) -> bool {
+    if !is_win32_edit_hwnd(hwnd) {
+        return false;
+    }
+    let (start, end) = win32_edit_get_sel(hwnd);
+    if delete_utf16_len <= 0 {
+        if insert_u16.is_empty() {
+            return true;
+        }
+        if !clear_sel_before_insert && start != end {
+            // Preserve non-collapsed selection check unless caller explicitly wants replacement
+            let _ = unsafe {
+                SendMessageW(
+                    hwnd,
+                    EM_SETSEL,
+                    Some(WPARAM(end as usize)),
+                    Some(LPARAM(end as isize)),
+                )
+            };
+        }
+        let mut nul_term = Vec::with_capacity(insert_u16.len() + 1);
+        nul_term.extend_from_slice(insert_u16);
+        nul_term.push(0);
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                EM_REPLACESEL,
+                Some(WPARAM(1)), // canUndo = TRUE
+                Some(LPARAM(nul_term.as_ptr() as isize)),
+            );
+        }
+        return true;
+    }
+
+    let del = delete_utf16_len as u32;
+    if start != end || start < del {
+        return false;
+    }
+    let sel_start = start - del;
+    let mut nul_term = Vec::with_capacity(insert_u16.len() + 1);
+    nul_term.extend_from_slice(insert_u16);
+    nul_term.push(0);
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            EM_SETSEL,
+            Some(WPARAM(sel_start as usize)),
+            Some(LPARAM(start as isize)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            EM_REPLACESEL,
+            Some(WPARAM(1)), // canUndo = TRUE
+            Some(LPARAM(nul_term.as_ptr() as isize)),
+        );
+    }
+    true
+}
+
+/// Resolve the classic Win32 `"Edit"` `HWND` backing `context`, if any.
+/// Prefers `recorded` (captured when `direct_text` started) so blur commits never touch a newly
+/// focused control, then verifies `context.GetActiveView()?.GetWnd()` against `GetFocus()`.
+fn resolve_context_win32_edit_hwnd(context: &ITfContext, recorded: Option<isize>) -> Option<HWND> {
+    if let Some(raw) = recorded {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool() && is_win32_edit_hwnd(hwnd) {
+            return Some(hwnd);
+        }
+        return None;
+    }
+
+    let view_hwnd = unsafe { context.GetActiveView().ok().and_then(|v| v.GetWnd().ok()) };
+    if let Some(vh) = view_hwnd
+        && !vh.0.is_null()
+    {
+        if is_win32_edit_hwnd(vh) {
+            return Some(vh);
+        }
+        let focus = unsafe { GetFocus() };
+        if is_win32_edit_hwnd(focus) && unsafe { IsChild(vh, focus) }.as_bool() {
+            return Some(focus);
+        }
+        // Context explicitly belongs to a non-Edit HWND (e.g. RICHEDIT50W, Chrome, Word)
+        return None;
+    }
+
+    let focus = unsafe { GetFocus() };
+    if is_win32_edit_hwnd(focus) {
+        return Some(focus);
+    }
+    None
+}
 
 pub struct CompositionSlot {
     pub composition: Option<ITfComposition>,
     /// Tracks text already committed directly in no-underline mode for minimal UTF-16 diff edits.
     pub direct_text: String,
+    /// When no-underline edits target a classic Win32 `Edit` control (Notepad/Explorer CUAS),
+    /// pins the exact HWND so blur commits never modify a newly focused control.
+    pub direct_edit_hwnd: Option<isize>,
 }
 
 impl CompositionSlot {
@@ -21,12 +292,14 @@ impl CompositionSlot {
         Self {
             composition: None,
             direct_text: String::new(),
+            direct_edit_hwnd: None,
         }
     }
 
     pub fn clear(&mut self) {
         self.composition = None;
         self.direct_text.clear();
+        self.direct_edit_hwnd = None;
     }
 }
 
@@ -38,12 +311,17 @@ pub enum EditOp {
     },
     CommitAndEnd {
         final_text: String,
+        /// Optional trailing boundary character (e.g. `' '`, `'.'`) to still emit at a relocated
+        /// caret if `direct_text` became stale mid-word in no-underline mode.
+        boundary_fallback: Option<char>,
     },
     EndCompositionOnly,
     InsertDirect {
         text: String,
     },
-    CancelComposition,
+    CancelComposition {
+        stale: Rc<RefCell<bool>>,
+    },
     ReadSurroundingWord {
         out: Rc<RefCell<Option<String>>>,
     },
@@ -88,10 +366,13 @@ impl ITfEditSession_Impl for UltiKeyEditSession_Impl {
                 underline,
                 stale,
             } => self.do_update_composition(ec, text, *underline, stale),
-            EditOp::CommitAndEnd { final_text } => self.do_commit_and_end(ec, final_text),
+            EditOp::CommitAndEnd {
+                final_text,
+                boundary_fallback,
+            } => self.do_commit_and_end(ec, final_text, *boundary_fallback),
             EditOp::EndCompositionOnly => self.do_end_composition_only(ec),
             EditOp::InsertDirect { text } => self.do_insert_direct(ec, text),
-            EditOp::CancelComposition => self.do_cancel_composition(ec),
+            EditOp::CancelComposition { stale } => self.do_cancel_composition(ec, stale),
             EditOp::ReadSurroundingWord { out } => self.do_read_surrounding_word(ec, out),
             EditOp::ReplacePrevAndStartComposition {
                 replace_utf16_len,
@@ -199,11 +480,22 @@ impl UltiKeyEditSession_Impl {
     /// Verify that the text immediately preceding the collapsed caret still matches `expected`
     /// in no-underline mode (detects mid-word mouse clicks within the same control so we never
     /// overwrite unrelated text at a relocated cursor).
-    fn verify_direct_caret_matches(&self, ec: u32, expected: &str) -> bool {
+    fn verify_direct_caret_matches(
+        &self,
+        ec: u32,
+        expected: &str,
+        win32_edit: Option<HWND>,
+    ) -> bool {
         if expected.is_empty() {
             return true;
         }
         let expected_u16: Vec<u16> = expected.encode_utf16().collect();
+
+        if let Some(hwnd) = win32_edit {
+            return win32_edit_text_before_caret(hwnd, expected_u16.len())
+                .is_some_and(|got| got == expected_u16);
+        }
+
         let Ok(Some(caret)) = self.get_collapsed_caret_range(ec) else {
             return false;
         };
@@ -233,7 +525,20 @@ impl UltiKeyEditSession_Impl {
         delete_utf16_len: i32,
         insert_u16: &[u16],
         clear_sel_before_insert: bool,
+        win32_edit: Option<HWND>,
     ) -> Result<bool> {
+        // Classic Win32 `Edit` (Windows 10 Notepad, File Explorer Rename/Address/Search/Save As):
+        // CUAS does not expose committed text in `ITextStoreACP`, so edit the `Edit` buffer
+        // directly and atomically via EM_SETSEL + EM_REPLACESEL with zero underline.
+        if let Some(hwnd) = win32_edit {
+            return Ok(win32_edit_replace_suffix(
+                hwnd,
+                delete_utf16_len,
+                insert_u16,
+                clear_sel_before_insert,
+            ));
+        }
+
         if delete_utf16_len <= 0 {
             if insert_u16.is_empty() {
                 return Ok(true);
@@ -243,7 +548,11 @@ impl UltiKeyEditSession_Impl {
             }
             let insert_at_sel: ITfInsertAtSelection = self.context.cast()?;
             let range = unsafe {
-                insert_at_sel.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), insert_u16)?
+                insert_at_sel.InsertTextAtSelection(
+                    ec,
+                    INSERT_TEXT_AT_SELECTION_FLAGS(0),
+                    insert_u16,
+                )?
             };
             self.set_caret_at_range_end(ec, &range)?;
             return Ok(true);
@@ -254,25 +563,36 @@ impl UltiKeyEditSession_Impl {
         };
         let word_range = unsafe { caret.Clone()? };
         let mut shifted = 0i32;
-        unsafe {
-            word_range.ShiftStart(ec, -delete_utf16_len, &mut shifted, std::ptr::null())?;
-        }
-        if shifted != -delete_utf16_len {
+        if unsafe { word_range.ShiftStart(ec, -delete_utf16_len, &mut shifted, std::ptr::null()) }
+            .is_err()
+            || shifted != -delete_utf16_len
+        {
             return Ok(false);
         }
 
-        let ctx_comp: ITfContextComposition = self.context.cast()?;
-        let comp = unsafe { ctx_comp.StartComposition(ec, &word_range, &self.sink)? };
-        let apply_res = (|| -> Result<()> {
-            let comp_range = unsafe { comp.GetRange()? };
-            unsafe {
-                comp_range.SetText(ec, 0, insert_u16)?;
-            }
-            self.set_caret_at_range_end(ec, &comp_range)
-        })();
-        let end_res = unsafe { comp.EndComposition(ec) };
-        apply_res?;
-        end_res?;
+        // Prefer atomic StartComposition + SetText + EndComposition so Chromium/Electron/React/
+        // Lexical/Word emit clean single-transaction composition updates with zero lingering underline;
+        // fall back to direct `word_range.SetText` if a host rejects starting composition on a range.
+        if let Ok(ctx_comp) = self.context.cast::<ITfContextComposition>()
+            && let Ok(comp) = unsafe { ctx_comp.StartComposition(ec, &word_range, &self.sink) }
+        {
+            let apply_res = (|| -> Result<()> {
+                let comp_range = unsafe { comp.GetRange()? };
+                unsafe {
+                    comp_range.SetText(ec, 0, insert_u16)?;
+                }
+                self.set_caret_at_range_end(ec, &comp_range)
+            })();
+            let end_res = unsafe { comp.EndComposition(ec) };
+            apply_res?;
+            end_res?;
+            return Ok(true);
+        }
+
+        unsafe {
+            word_range.SetText(ec, 0, insert_u16)?;
+        }
+        self.set_caret_at_range_end(ec, &word_range)?;
         Ok(true)
     }
 
@@ -283,9 +603,18 @@ impl UltiKeyEditSession_Impl {
         underline: bool,
         stale: &Rc<RefCell<bool>>,
     ) -> Result<()> {
-        let has_open_comp = self.slot.borrow().composition.is_some();
-        if underline || has_open_comp {
-            self.slot.borrow_mut().direct_text.clear();
+        let (has_open_comp, has_direct_word) = {
+            let slot = self.slot.borrow();
+            (slot.composition.is_some(), !slot.direct_text.is_empty())
+        };
+        // Keep an in-flight word on the mode it started with (underlined or direct) so toggling
+        // `composition_underline` mid-word never orphans a composition or duplicates `direct_text`.
+        if (underline && !has_direct_word) || has_open_comp {
+            {
+                let mut slot = self.slot.borrow_mut();
+                slot.direct_text.clear();
+                slot.direct_edit_hwnd = None;
+            }
             let comp = self.ensure_composition(ec)?;
             let range = unsafe { comp.GetRange()? };
             let wide: Vec<u16> = text.encode_utf16().collect();
@@ -295,27 +624,42 @@ impl UltiKeyEditSession_Impl {
             return self.set_caret_at_range_end(ec, &range);
         }
 
-        let prev = self.slot.borrow().direct_text.clone();
-        if !prev.is_empty() && !self.verify_direct_caret_matches(ec, &prev) {
-            self.slot.borrow_mut().direct_text.clear();
+        let (prev, recorded_hwnd) = {
+            let slot = self.slot.borrow();
+            (slot.direct_text.clone(), slot.direct_edit_hwnd)
+        };
+        let win32_edit = resolve_context_win32_edit_hwnd(&self.context, recorded_hwnd);
+        if !prev.is_empty() && !self.verify_direct_caret_matches(ec, &prev, win32_edit) {
+            self.slot.borrow_mut().clear();
             *stale.borrow_mut() = true;
             return Ok(());
         }
         let (del_len, ins_u16) = compute_utf16_diff(&prev, text);
-        let ok = self.do_replace_suffix_atomic(ec, del_len, &ins_u16, prev.is_empty())?;
+        let ok = self.do_replace_suffix_atomic(ec, del_len, &ins_u16, prev.is_empty(), win32_edit)?;
         if ok {
-            self.slot.borrow_mut().direct_text = text.to_string();
+            let mut slot = self.slot.borrow_mut();
+            slot.direct_text = text.to_string();
+            slot.direct_edit_hwnd = win32_edit.map(|h| h.0 as isize);
         } else {
-            self.slot.borrow_mut().direct_text.clear();
+            self.slot.borrow_mut().clear();
             *stale.borrow_mut() = true;
         }
         Ok(())
     }
 
-    fn do_commit_and_end(&self, ec: u32, final_text: &str) -> Result<()> {
-        let (comp_opt, prev_direct) = {
+    fn do_commit_and_end(
+        &self,
+        ec: u32,
+        final_text: &str,
+        boundary_fallback: Option<char>,
+    ) -> Result<()> {
+        let (comp_opt, prev_direct, recorded_hwnd) = {
             let mut slot = self.slot.borrow_mut();
-            (slot.composition.take(), std::mem::take(&mut slot.direct_text))
+            (
+                slot.composition.take(),
+                std::mem::take(&mut slot.direct_text),
+                slot.direct_edit_hwnd.take(),
+            )
         };
         if let Some(comp) = comp_opt {
             let apply_res = (|| -> Result<()> {
@@ -332,14 +676,23 @@ impl UltiKeyEditSession_Impl {
             apply_res?;
             end_res?;
         } else if !prev_direct.is_empty() {
+            let win32_edit = resolve_context_win32_edit_hwnd(&self.context, recorded_hwnd);
             let (del_len, ins_u16) = compute_utf16_diff(&prev_direct, final_text);
             if del_len == 0 && ins_u16.is_empty() {
                 return Ok(());
             }
-            if del_len > 0 && !self.verify_direct_caret_matches(ec, &prev_direct) {
+            if del_len > 0 && !self.verify_direct_caret_matches(ec, &prev_direct, win32_edit) {
+                // Caret moved mid-word: never overwrite unrelated text, but still emit any
+                // eaten boundary key (Space/punctuation) at the current cursor.
+                if let Some(ch) = boundary_fallback {
+                    let mut buf = [0u16; 2];
+                    let b_u16 = ch.encode_utf16(&mut buf);
+                    let cur_edit = resolve_context_win32_edit_hwnd(&self.context, None);
+                    let _ = self.do_replace_suffix_atomic(ec, 0, b_u16, false, cur_edit)?;
+                }
                 return Ok(());
             }
-            let _ = self.do_replace_suffix_atomic(ec, del_len, &ins_u16, false)?;
+            let _ = self.do_replace_suffix_atomic(ec, del_len, &ins_u16, false, win32_edit)?;
         } else if !final_text.is_empty() {
             // Fallback if host cleared/dropped the composition handle so Space/punctuation & text are never lost.
             self.do_insert_direct(ec, final_text)?;
@@ -352,6 +705,7 @@ impl UltiKeyEditSession_Impl {
         let comp_opt = {
             let mut slot = self.slot.borrow_mut();
             slot.direct_text.clear();
+            slot.direct_edit_hwnd = None;
             slot.composition.take()
         };
         if let Some(comp) = comp_opt {
@@ -363,18 +717,27 @@ impl UltiKeyEditSession_Impl {
     }
 
     fn do_insert_direct(&self, ec: u32, text: &str) -> Result<()> {
-        let insert_at_sel: ITfInsertAtSelection = self.context.cast()?;
         let wide: Vec<u16> = text.encode_utf16().collect();
+        if let Some(hwnd) = resolve_context_win32_edit_hwnd(&self.context, None)
+            && win32_edit_replace_suffix(hwnd, 0, &wide, true)
+        {
+            return Ok(());
+        }
+        let insert_at_sel: ITfInsertAtSelection = self.context.cast()?;
         let range = unsafe {
             insert_at_sel.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &wide)?
         };
         self.set_caret_at_range_end(ec, &range)
     }
 
-    fn do_cancel_composition(&self, ec: u32) -> Result<()> {
-        let (comp_opt, prev_direct) = {
+    fn do_cancel_composition(&self, ec: u32, stale: &Rc<RefCell<bool>>) -> Result<()> {
+        let (comp_opt, prev_direct, recorded_hwnd) = {
             let mut slot = self.slot.borrow_mut();
-            (slot.composition.take(), std::mem::take(&mut slot.direct_text))
+            (
+                slot.composition.take(),
+                std::mem::take(&mut slot.direct_text),
+                slot.direct_edit_hwnd.take(),
+            )
         };
         if let Some(comp) = comp_opt {
             if let Ok(range) = unsafe { comp.GetRange() } {
@@ -385,9 +748,14 @@ impl UltiKeyEditSession_Impl {
             unsafe {
                 let _ = comp.EndComposition(ec);
             }
-        } else if !prev_direct.is_empty() && self.verify_direct_caret_matches(ec, &prev_direct) {
-            let del_len = prev_direct.encode_utf16().count() as i32;
-            let _ = self.do_replace_suffix_atomic(ec, del_len, &[], false);
+        } else if !prev_direct.is_empty() {
+            let win32_edit = resolve_context_win32_edit_hwnd(&self.context, recorded_hwnd);
+            if self.verify_direct_caret_matches(ec, &prev_direct, win32_edit) {
+                let del_len = prev_direct.encode_utf16().count() as i32;
+                let _ = self.do_replace_suffix_atomic(ec, del_len, &[], false, win32_edit);
+            } else {
+                *stale.borrow_mut() = true;
+            }
         }
         Ok(())
     }
@@ -420,24 +788,34 @@ impl UltiKeyEditSession_Impl {
     }
 
     fn do_read_surrounding_word(&self, ec: u32, out: &Rc<RefCell<Option<String>>>) -> Result<()> {
-        let Some(caret) = self.get_collapsed_caret_range(ec)? else {
-            return Ok(());
-        };
-        let probe = unsafe { caret.Clone()? };
-        let mut shifted = 0i32;
-        if unsafe { probe.ShiftStart(ec, -10, &mut shifted, std::ptr::null()) }.is_err()
-            || shifted >= 0
+        if let Some(caret) = self.get_collapsed_caret_range(ec)? {
+            let probe = unsafe { caret.Clone()? };
+            let mut shifted = 0i32;
+            if unsafe { probe.ShiftStart(ec, -10, &mut shifted, std::ptr::null()) }.is_ok()
+                && shifted < 0
+            {
+                let mut buf = [0u16; 16];
+                let mut got = 0u32;
+                if unsafe { probe.GetText(ec, 0, &mut buf, &mut got) }.is_ok() && got > 0 {
+                    let s = String::from_utf16_lossy(&buf[..got as usize]);
+                    if let Some(word) = extract_rehydratable_word(&s) {
+                        *out.borrow_mut() = Some(word);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        // Win32 `Edit` fallback (Windows 10 Notepad / Explorer under CUAS where TSF exposes no history)
+        if let Some(hwnd) = resolve_context_win32_edit_hwnd(&self.context, None)
+            && !is_win32_edit_password(hwnd)
+            && let Some(u16s) = win32_edit_text_before_caret(hwnd, 16)
+            && !u16s.is_empty()
         {
-            return Ok(());
-        }
-        let mut buf = [0u16; 16];
-        let mut got = 0u32;
-        if unsafe { probe.GetText(ec, 0, &mut buf, &mut got) }.is_err() || got == 0 {
-            return Ok(());
-        }
-        let s = String::from_utf16_lossy(&buf[..got as usize]);
-        if let Some(word) = extract_rehydratable_word(&s) {
-            *out.borrow_mut() = Some(word);
+            let s = String::from_utf16_lossy(&u16s);
+            if let Some(word) = extract_rehydratable_word(&s) {
+                *out.borrow_mut() = Some(word);
+            }
         }
         Ok(())
     }
@@ -453,23 +831,63 @@ impl UltiKeyEditSession_Impl {
         if replace_utf16_len <= 0 {
             return Ok(());
         }
-        let Some(caret) = self.get_collapsed_caret_range(ec)? else {
+
+        let win32_edit = resolve_context_win32_edit_hwnd(&self.context, None);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+
+        // Direct atomic Win32 `Edit` re-hydration for no-underline mode (Notepad / Explorer CUAS)
+        if !underline
+            && let Some(hwnd) = win32_edit
+        {
+            if win32_edit_replace_suffix(hwnd, replace_utf16_len, &wide, false) {
+                let mut slot = self.slot.borrow_mut();
+                slot.composition = None;
+                slot.direct_text = text.to_string();
+                slot.direct_edit_hwnd = Some(hwnd.0 as isize);
+                *applied.borrow_mut() = true;
+            }
+            return Ok(());
+        }
+
+        let tsf_word_range = (|| -> Option<ITfRange> {
+            let caret = self.get_collapsed_caret_range(ec).ok()??;
+            let word_range = unsafe { caret.Clone().ok()? };
+            let mut shifted = 0i32;
+            unsafe {
+                word_range
+                    .ShiftStart(ec, -replace_utf16_len, &mut shifted, std::ptr::null())
+                    .ok()?;
+            }
+            if shifted == -replace_utf16_len {
+                Some(word_range)
+            } else {
+                None
+            }
+        })();
+
+        let Some(word_range) = tsf_word_range else {
+            // CUAS Win32 `Edit` fallback for underline=true re-hydration: remove old committed word
+            // via EM_SETSEL + EM_REPLACESEL, then start a normal underlined TSF composition.
+            if underline
+                && let Some(hwnd) = win32_edit
+                && win32_edit_replace_suffix(hwnd, replace_utf16_len, &[], false)
+            {
+                let comp = self.ensure_composition(ec)?;
+                let range = unsafe { comp.GetRange()? };
+                unsafe {
+                    range.SetText(ec, 0, &wide)?;
+                }
+                self.set_caret_at_range_end(ec, &range)?;
+                *applied.borrow_mut() = true;
+            }
             return Ok(());
         };
-        let word_range = unsafe { caret.Clone()? };
-        let mut shifted = 0i32;
-        unsafe {
-            word_range.ShiftStart(ec, -replace_utf16_len, &mut shifted, std::ptr::null())?;
-        }
-        if shifted != -replace_utf16_len {
-            return Ok(());
-        }
+
         let ctx_comp: ITfContextComposition = self.context.cast()?;
         let comp = unsafe { ctx_comp.StartComposition(ec, &word_range, &self.sink)? };
 
         let apply_res = (|| -> Result<()> {
             let comp_range = unsafe { comp.GetRange()? };
-            let wide: Vec<u16> = text.encode_utf16().collect();
             unsafe {
                 comp_range.SetText(ec, 0, &wide)?;
             }
@@ -487,6 +905,7 @@ impl UltiKeyEditSession_Impl {
             let mut slot = self.slot.borrow_mut();
             slot.composition = Some(comp);
             slot.direct_text.clear();
+            slot.direct_edit_hwnd = None;
         } else {
             unsafe {
                 comp.EndComposition(ec)?;
@@ -494,6 +913,7 @@ impl UltiKeyEditSession_Impl {
             let mut slot = self.slot.borrow_mut();
             slot.composition = None;
             slot.direct_text = text.to_string();
+            slot.direct_edit_hwnd = None;
         }
         *applied.borrow_mut() = true;
         Ok(())

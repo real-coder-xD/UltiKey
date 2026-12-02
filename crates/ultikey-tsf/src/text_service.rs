@@ -1,6 +1,11 @@
 // Rust | crates/ultikey-tsf/src/text_service.rs | Standalone zero-daemon Windows TSF Vietnamese IME
 
-use crate::edit_session::{CompositionSlot, EditOp, UltiKeyEditSession};
+use crate::edit_session::{
+    CompositionSlot, EditOp, UltiKeyEditSession, clear_focused_win32_edit_selection,
+    win32_edit_has_selection,
+};
+#[cfg(test)]
+use crate::edit_session::{clear_win32_edit_selection_for_hwnd, is_win32_edit_hwnd};
 use crate::guid::GUID_PRESERVEDKEY_ALT_Z;
 use std::cell::RefCell;
 use std::fs;
@@ -12,7 +17,9 @@ use ultikey_core::app_memory::{default_app_states_path, get_app_state, set_app_s
 use ultikey_core::config::{AppConfig, AppToggleHotkey, MacroContext};
 use ultikey_core::logger::{LogLevel, extract_panic_message, log_line};
 use ultikey_core::{InputMethod, TypingEngine};
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, LPARAM, WPARAM};
+#[cfg(test)]
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -35,73 +42,16 @@ use windows::Win32::UI::TextServices::{
     TF_MOD_SHIFT, TF_PRESERVEDKEY, TS_SD_READONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GWL_STYLE, GetClassNameW, GetWindowLongW, PostMessageW, SendMessageW, WM_APP,
-    WM_KEYDOWN, WM_KEYUP,
+    FindWindowW, PostMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
 };
+#[cfg(test)]
+use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows_core::{BOOL, ComObjectInterface, Interface, PCWSTR, Result, implement};
 
 const TRAY_WINDOW_CLASS: &str = "UltiKeyModernTrayHiddenClass";
 const WM_TRAY_VE_STATE: u32 = WM_APP + 54;
-const EM_GETSEL: u32 = 0x00B0;
-const EM_REPLACESEL: u32 = 0x00C2;
+#[cfg(test)]
 const ES_READONLY: u32 = 0x0800;
-
-fn is_win32_edit_hwnd(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() {
-        return false;
-    }
-    let mut cls = [0u16; 32];
-    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
-    if !(len == 4 && String::from_utf16_lossy(&cls[..len]).eq_ignore_ascii_case("Edit")) {
-        return false;
-    }
-    // Never treat read-only Win32 Edit controls (e.g. Explorer Properties Location box) as editable.
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    (style & ES_READONLY) == 0
-}
-
-fn win32_edit_has_selection(hwnd: HWND) -> bool {
-    if !is_win32_edit_hwnd(hwnd) {
-        return false;
-    }
-    let mut start: u32 = 0;
-    let mut end: u32 = 0;
-    unsafe {
-        let _ = SendMessageW(
-            hwnd,
-            EM_GETSEL,
-            Some(WPARAM(&mut start as *mut u32 as usize)),
-            Some(LPARAM(&mut end as *mut u32 as isize)),
-        );
-    }
-    start != end
-}
-
-/// Clear any active blue highlight selection in a classic Win32 `Edit` control (e.g. File
-/// Explorer F2 rename, New Folder, Save As dialog) BEFORE CUAS starts an IME composition.
-/// Under CUAS (`msctf.dll`), `ITextStoreACP` does not expose pre-existing `Edit` text, so
-/// starting a composition over a highlighted word can otherwise keep the old text selected next
-/// to the new composition (`Zalo [Alo]Alo`).
-fn clear_win32_edit_selection_for_hwnd(hwnd: HWND) -> bool {
-    if !win32_edit_has_selection(hwnd) {
-        return false;
-    }
-    const EMPTY_WIDE: [u16; 1] = [0];
-    unsafe {
-        let _ = SendMessageW(
-            hwnd,
-            EM_REPLACESEL,
-            Some(WPARAM(1)), // canUndo = TRUE
-            Some(LPARAM(EMPTY_WIDE.as_ptr() as isize)),
-        );
-    }
-    true
-}
-
-fn clear_focused_win32_edit_selection() -> bool {
-    let focus = unsafe { GetFocus() };
-    clear_win32_edit_selection_for_hwnd(focus)
-}
 
 fn hotkey_to_preserved_key(hk: AppToggleHotkey) -> Option<TF_PRESERVEDKEY> {
     match hk {
@@ -764,7 +714,7 @@ impl UltiKeyTextService_Impl {
             EditOp::CommitAndEnd { .. } => "CommitAndEnd",
             EditOp::EndCompositionOnly => "EndCompositionOnly",
             EditOp::InsertDirect { .. } => "InsertDirect",
-            EditOp::CancelComposition => "CancelComposition",
+            EditOp::CancelComposition { .. } => "CancelComposition",
             EditOp::ReadSurroundingWord { .. } => "ReadSurroundingWord",
             EditOp::ReplacePrevAndStartComposition { .. } => "ReplacePrevAndStartComposition",
         };
@@ -947,13 +897,20 @@ impl UltiKeyTextService_Impl {
     /// - Multi-line text (`\n`) cleanly cancels the TSF composition first (eliminating CRLF/ACP desync
     ///   and rich-text `contenteditable`/Lexical rejection), then emits UTF-16 `KEYEVENTF_UNICODE` +
     ///   `Shift+Enter` line breaks via `SendInput`, with automatic pure-TSF fallback in strict sandboxes.
-    fn commit_text_cleanly(&self, context: &ITfContext, clean_text: String, left_steps: usize) {
+    fn commit_text_cleanly(
+        &self,
+        context: &ITfContext,
+        clean_text: String,
+        left_steps: usize,
+        boundary_fallback: Option<char>,
+    ) {
         if !clean_text.contains('\n') {
             let _ = self.run_edit(
                 context,
                 TF_ES_SYNC | TF_ES_READWRITE,
                 EditOp::CommitAndEnd {
                     final_text: clean_text,
+                    boundary_fallback,
                 },
             );
             send_left_arrow_steps(left_steps);
@@ -980,7 +937,9 @@ impl UltiKeyTextService_Impl {
         let _ = self.run_edit(
             context,
             TF_ES_SYNC | TF_ES_READWRITE,
-            EditOp::CancelComposition,
+            EditOp::CancelComposition {
+                stale: Rc::new(RefCell::new(false)),
+            },
         );
 
         if !send_multiline_via_sendinput(&clean_text) {
@@ -999,7 +958,7 @@ impl UltiKeyTextService_Impl {
             return;
         }
         let (final_text, left_steps, _) = self.finalize_buffer_with_boundary(None, allow_macro);
-        self.commit_text_cleanly(context, final_text, left_steps);
+        self.commit_text_cleanly(context, final_text, left_steps, None);
     }
 
     /// Cleanly commit any active word and close any lingering `ITfComposition` on focus loss
@@ -1127,7 +1086,7 @@ impl UltiKeyTextService_Impl {
                 }
             };
             if let Some(raw_text) = restored {
-                self.commit_text_cleanly(context, raw_text, 0);
+                self.commit_text_cleanly(context, raw_text, 0, None);
                 return true;
             }
             return false;
@@ -1146,11 +1105,21 @@ impl UltiKeyTextService_Impl {
                     }
                 };
                 if next_text.is_empty() {
+                    let stale = Rc::new(RefCell::new(false));
                     let _ = self.run_edit(
                         context,
                         TF_ES_SYNC | TF_ES_READWRITE,
-                        EditOp::CancelComposition,
+                        EditOp::CancelComposition {
+                            stale: stale.clone(),
+                        },
                     );
+                    if *stale.borrow() {
+                        let mut st = self.state.borrow_mut();
+                        st.engine.reset_all();
+                        st.macro_buf.clear();
+                        st.slot.borrow_mut().clear();
+                        return false;
+                    }
                 } else {
                     let underline = self.state.borrow().app_cfg.composition_underline;
                     let stale = Rc::new(RefCell::new(false));
@@ -1188,7 +1157,12 @@ impl UltiKeyTextService_Impl {
                 } else {
                     format!("{committed} ")
                 };
-                self.commit_text_cleanly(context, out, left_steps);
+                self.commit_text_cleanly(
+                    context,
+                    out,
+                    left_steps,
+                    if has_cursor { None } else { Some(' ') },
+                );
                 return true;
             }
             self.state.borrow_mut().engine.commit_with_boundary(' ');
@@ -1206,7 +1180,7 @@ impl UltiKeyTextService_Impl {
                 self.finalize_buffer_with_boundary(None, true);
             let swallow_expanded =
                 swallow_template || has_cursor || left_steps > 0 || committed.contains('\n');
-            self.commit_text_cleanly(context, committed, left_steps);
+            self.commit_text_cleanly(context, committed, left_steps, None);
             if !swallow_expanded {
                 forward_commit_trigger_key(VIRTUAL_KEY(vk), lparam);
             }
@@ -1343,7 +1317,7 @@ impl UltiKeyTextService_Impl {
                     let (committed, left_steps, has_cursor) =
                         self.finalize_buffer_with_boundary(Some(ch), allow_punct_macro);
                     let steps = if has_cursor { left_steps + 1 } else { 0 };
-                    self.commit_text_cleanly(context, format!("{committed}{ch}"), steps);
+                    self.commit_text_cleanly(context, format!("{committed}{ch}"), steps, Some(ch));
                     return true;
                 } else {
                     clear_focused_win32_edit_selection();
@@ -1690,13 +1664,21 @@ impl ITfCompositionSink_Impl for UltiKeyTextService_Impl {
     ) -> Result<()> {
         guard("OnCompositionTerminated", || {
             let mut st = self.state.borrow_mut();
-            st.slot.borrow_mut().clear();
-            st.engine.reset_all();
-            st.macro_buf.clear();
+            // Only reset if we actually own an open underlined composition; transient atomic
+            // Start+EndComposition edits in no-underline mode never populate `slot.composition`.
+            if st.slot.borrow().composition.is_some() {
+                st.slot.borrow_mut().clear();
+                st.engine.reset_all();
+                st.macro_buf.clear();
+            }
             Ok(())
         })
     }
 }
+
+#[cfg(test)]
+#[path = "app_compat_tests.rs"]
+mod app_compat_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1752,7 +1734,7 @@ mod tests {
         assert!(!is_standalone_modifier_vk(b'A' as u16));
     }
 
-    static TEST_COM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static TEST_COM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn com_refcount_tracks_live_text_service_and_vni_rehydrate_and_macros() {
