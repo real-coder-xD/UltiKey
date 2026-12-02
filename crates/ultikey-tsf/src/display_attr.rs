@@ -7,7 +7,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl,
     ITfCategoryMgr, ITfDisplayAttributeInfo, ITfDisplayAttributeInfo_Impl, TF_ATTR_INPUT,
-    TF_CT_NONE, TF_DA_COLOR, TF_DISPLAYATTRIBUTE, TF_LS_DOT,
+    TF_CT_NONE, TF_DA_COLOR, TF_DISPLAYATTRIBUTE, TF_LS_SOLID,
 };
 use windows_core::{BOOL, BSTR, GUID, Result, implement};
 
@@ -21,7 +21,7 @@ pub fn default_input_display_attribute() -> TF_DISPLAYATTRIBUTE {
             r#type: TF_CT_NONE,
             ..Default::default()
         },
-        lsStyle: TF_LS_DOT,
+        lsStyle: TF_LS_SOLID,
         fBoldLine: BOOL(0),
         crLine: TF_DA_COLOR {
             r#type: TF_CT_NONE,

@@ -1784,7 +1784,7 @@ fn visual_underline_on_vs_off_richedit50w_pixel_and_hot_reload_probe() {
         FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, SelectObject,
     };
     use windows::Win32::UI::TextServices::{
-        GUID_PROP_ATTRIBUTE, TF_ATTR_INPUT, TF_DISPLAYATTRIBUTE, TF_LS_DOT,
+        GUID_PROP_ATTRIBUTE, TF_ATTR_INPUT, TF_DISPLAYATTRIBUTE, TF_LS_SOLID,
     };
     use windows::Win32::UI::WindowsAndMessaging::WM_SETFONT;
 
@@ -1859,7 +1859,7 @@ fn visual_underline_on_vs_off_richedit50w_pixel_and_hot_reload_probe() {
         unsafe {
             info.GetAttributeInfo(&mut da).expect("GetAttributeInfo");
         }
-        assert_eq!(da.lsStyle, TF_LS_DOT);
+        assert_eq!(da.lsStyle, TF_LS_SOLID);
         assert_eq!(da.bAttr, TF_ATTR_INPUT);
         let enum_da = unsafe { prov.EnumDisplayAttributeInfo() }.expect("EnumDisplayAttributeInfo");
         let mut items = [None];
