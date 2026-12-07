@@ -5,10 +5,10 @@ use crate::display_attr::{
 };
 use crate::edit_session::{
     CompositionSlot, EditOp, UltiKeyEditSession, clear_focused_win32_edit_selection,
-    win32_edit_has_selection,
+    is_transitory_floating_context, is_win32_edit_hwnd, win32_edit_has_selection,
 };
 #[cfg(test)]
-use crate::edit_session::{clear_win32_edit_selection_for_hwnd, is_win32_edit_hwnd};
+use crate::edit_session::clear_win32_edit_selection_for_hwnd;
 use crate::guid::{GUID_PRESERVEDKEY_ALT_Z, GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT};
 use std::cell::RefCell;
 use std::fs;
@@ -33,8 +33,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DIVIDE,
     VK_ESCAPE, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_OEM_1,
     VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
-    VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-    VK_SPACE, VK_SUBTRACT, VK_TAB,
+    VK_OEM_PERIOD, VK_OEM_PLUS, VK_PACKET, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB,
 };
 use windows::Win32::UI::TextServices::{
     IEnumTfDisplayAttributeInfo, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl,
@@ -47,7 +47,7 @@ use windows::Win32::UI::TextServices::{
     TS_SD_READONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
+    FindWindowW, GetMessageExtraInfo, PostMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
 };
 #[cfg(test)]
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -55,6 +55,10 @@ use windows_core::{BOOL, ComObjectInterface, Interface, PCWSTR, Result, implemen
 
 const TRAY_WINDOW_CLASS: &str = "UltiKeyModernTrayHiddenClass";
 const WM_TRAY_VE_STATE: u32 = WM_APP + 54;
+/// Magic `dwExtraInfo` tag ("UKSY") stamped onto all synthetic `SendInput` events emitted by
+/// UltiKey so `ITfKeyEventSink::OnTestKeyDown` / `OnKeyDown` immediately pass them through
+/// without re-entering composition or cancelling the active word buffer.
+pub(crate) const ULTIKEY_SYNTHETIC_EXTRA_INFO: usize = 0x554B_5359;
 #[cfg(test)]
 const ES_READONLY: u32 = 0x0800;
 
@@ -277,7 +281,7 @@ fn push_vk_input(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY, key_up: bool) {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: ULTIKEY_SYNTHETIC_EXTRA_INFO,
             },
         },
     });
@@ -292,7 +296,7 @@ fn push_unicode_input(inputs: &mut Vec<INPUT>, unit: u16) {
                 wScan: unit,
                 dwFlags: KEYEVENTF_UNICODE,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: ULTIKEY_SYNTHETIC_EXTRA_INFO,
             },
         },
     });
@@ -304,10 +308,41 @@ fn push_unicode_input(inputs: &mut Vec<INPUT>, unit: u16) {
                 wScan: unit,
                 dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: ULTIKEY_SYNTHETIC_EXTRA_INFO,
             },
         },
     });
+}
+
+/// Compute minimal character-level suffix diff `(delete_chars, insert_tail)` to transform `prev`
+/// into `next` without re-sending unchanged leading characters.
+pub(crate) fn compute_char_diff<'a>(prev: &str, next: &'a str) -> (usize, &'a str) {
+    let mut common_chars = 0usize;
+    let mut common_bytes = 0usize;
+    for (a, b) in prev.chars().zip(next.chars()) {
+        if a != b {
+            break;
+        }
+        common_chars += 1;
+        common_bytes += b.len_utf8();
+    }
+    let delete_chars = prev.chars().count().saturating_sub(common_chars);
+    (delete_chars, &next[common_bytes..])
+}
+
+/// Build an atomic `SendInput` batch (`VK_BACK` × `delete_chars` + `KEYEVENTF_UNICODE` × `insert_tail`)
+/// tagged with `ULTIKEY_SYNTHETIC_EXTRA_INFO` for CUAS non-inline legacy windows.
+pub(crate) fn build_cuas_inline_diff_events(prev: &str, next: &str) -> (Vec<INPUT>, usize) {
+    let (del_chars, ins_tail) = compute_char_diff(prev, next);
+    let mut inputs = Vec::with_capacity(del_chars * 2 + ins_tail.len() * 2);
+    for _ in 0..del_chars {
+        push_vk_input(&mut inputs, VK_BACK, false);
+        push_vk_input(&mut inputs, VK_BACK, true);
+    }
+    for unit in ins_tail.encode_utf16() {
+        push_unicode_input(&mut inputs, unit);
+    }
+    (inputs, del_chars)
 }
 
 /// Build an atomic `SendInput` batch for multi-line macros:
@@ -331,6 +366,30 @@ pub(crate) fn build_multiline_sendinput_events(text: &str) -> Vec<INPUT> {
     inputs
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CUAS_INPUT_CAPTURE: RefCell<Option<Vec<INPUT>>> = const { RefCell::new(None) };
+}
+
+fn dispatch_cuas_sendinput(inputs: &[INPUT]) -> bool {
+    #[cfg(test)]
+    {
+        let captured = TEST_CUAS_INPUT_CAPTURE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(buf) = slot.as_mut() {
+                buf.extend_from_slice(inputs);
+                true
+            } else {
+                false
+            }
+        });
+        if captured {
+            return true;
+        }
+    }
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent == inputs.len() as u32
+}
 fn send_multiline_via_sendinput(text: &str) -> bool {
     let inputs = build_multiline_sendinput_events(text);
     if inputs.is_empty() {
@@ -482,6 +541,9 @@ struct ServiceState {
     engine: TypingEngine,
     /// Active macro buffer (for keys starting with `;` such as `;vn`, `;tv`).
     macro_buf: String,
+    /// Fallback guard for synthetic `VK_BACK` count if a hook/RDP strips `dwExtraInfo`.
+    synthetic_backspaces_pending: usize,
+    synthetic_backspaces_deadline: Option<Instant>,
 }
 
 impl ServiceState {
@@ -530,6 +592,8 @@ impl Default for ServiceState {
             host_exe,
             engine: TypingEngine::new(ultikey_core::EngineConfig::default()),
             macro_buf: String::new(),
+            synthetic_backspaces_pending: 0,
+            synthetic_backspaces_deadline: None,
         };
         st.engine.config = st.compute_engine_config();
         st
@@ -924,7 +988,154 @@ impl UltiKeyTextService_Impl {
         (committed, 0, false)
     }
 
+    /// Returns true if the current key event originated from UltiKey's own `SendInput`
+    /// (`KEYEVENTF_UNICODE` -> `VK_PACKET`, or `dwExtraInfo == ULTIKEY_SYNTHETIC_EXTRA_INFO`,
+    /// or bounded pending synthetic `VK_BACK` fallback). Must pass through untouched without
+    /// committing or resetting the active composition.
+    fn is_synthetic_key_event(&self, vk: u16, consume_fallback: bool) -> bool {
+        if vk == VK_PACKET.0 {
+            return true;
+        }
+        let extra = unsafe { GetMessageExtraInfo().0 as usize };
+        if extra == ULTIKEY_SYNTHETIC_EXTRA_INFO {
+            if vk == VK_BACK.0 && consume_fallback {
+                let mut st = self.state.borrow_mut();
+                st.synthetic_backspaces_pending = st.synthetic_backspaces_pending.saturating_sub(1);
+                if st.synthetic_backspaces_pending == 0 {
+                    st.synthetic_backspaces_deadline = None;
+                }
+            }
+            return true;
+        }
+        if vk == VK_BACK.0 {
+            let mut st = self.state.borrow_mut();
+            if st.synthetic_backspaces_pending > 0
+                && st
+                    .synthetic_backspaces_deadline
+                    .is_some_and(|deadline| Instant::now() <= deadline)
+            {
+                if consume_fallback {
+                    st.synthetic_backspaces_pending -= 1;
+                    if st.synthetic_backspaces_pending == 0 {
+                        st.synthetic_backspaces_deadline = None;
+                    }
+                }
+                return true;
+            }
+            st.synthetic_backspaces_pending = 0;
+            st.synthetic_backspaces_deadline = None;
+        }
+        false
+    }
+
+    /// Returns true when `context` would spawn Windows' floating white green-arrow
+    /// (`CiceroUIWndFrame` / `MSCTFIME UI` / `TF_TRANSITORYEXTENSION_FLOATING`) box on
+    /// `StartComposition`, so UltiKey should emit inline via `SendInput` instead.
+    fn should_use_cuas_inline(&self, context: &ITfContext) -> bool {
+        let focus = unsafe { GetFocus() };
+        if is_win32_edit_hwnd(focus) {
+            return false;
+        }
+        let st = self.state.borrow();
+        let slot = st.slot.borrow();
+        if !slot.cuas_inline_text.is_empty() && slot.cuas_inline_hwnd == Some(focus.0 as isize) {
+            return true;
+        }
+        if slot.is_known_floating_hwnd(focus) {
+            return true;
+        }
+        drop(slot);
+        drop(st);
+        is_transitory_floating_context(context)
+    }
+
+    fn send_cuas_inline_diff(&self, prev: &str, next: &str) -> bool {
+        let (inputs, del_chars) = build_cuas_inline_diff_events(prev, next);
+        if inputs.is_empty() {
+            return true;
+        }
+        if del_chars > 0 {
+            let mut st = self.state.borrow_mut();
+            st.synthetic_backspaces_pending =
+                st.synthetic_backspaces_pending.saturating_add(del_chars);
+            st.synthetic_backspaces_deadline = Some(Instant::now() + Duration::from_millis(300));
+        }
+        let ok = dispatch_cuas_sendinput(&inputs);
+        if !ok {
+            if del_chars > 0 {
+                let mut st = self.state.borrow_mut();
+                st.synthetic_backspaces_pending =
+                    st.synthetic_backspaces_pending.saturating_sub(del_chars);
+                if st.synthetic_backspaces_pending == 0 {
+                    st.synthetic_backspaces_deadline = None;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    fn apply_cuas_inline_update(&self, next_text: &str) -> bool {
+        let focus = unsafe { GetFocus() };
+        let prev = {
+            let st = self.state.borrow();
+            let mut slot = st.slot.borrow_mut();
+            if slot.cuas_inline_hwnd.is_some() && slot.cuas_inline_hwnd != Some(focus.0 as isize) {
+                slot.cuas_inline_text.clear();
+            }
+            slot.cuas_inline_text.clone()
+        };
+        if !self.send_cuas_inline_diff(&prev, next_text) {
+            return false;
+        }
+        let st = self.state.borrow();
+        let mut slot = st.slot.borrow_mut();
+        slot.composition = None;
+        slot.direct_text.clear();
+        slot.direct_edit_hwnd = None;
+        slot.cuas_inline_text = next_text.to_string();
+        slot.cuas_inline_hwnd = if focus.0.is_null() {
+            None
+        } else {
+            Some(focus.0 as isize)
+        };
+        true
+    }
+
+    fn apply_cuas_inline_commit(&self, final_text: &str) {
+        let focus = unsafe { GetFocus() };
+        let (prev, pinned_hwnd) = {
+            let st = self.state.borrow();
+            let mut slot = st.slot.borrow_mut();
+            (
+                std::mem::take(&mut slot.cuas_inline_text),
+                slot.cuas_inline_hwnd.take(),
+            )
+        };
+        // Only emit diff when the original CUAS window still owns focus (never leak Backspace
+        // into a different window if focus changed unexpectedly).
+        if pinned_hwnd.is_none() || pinned_hwnd == Some(focus.0 as isize) {
+            let _ = self.send_cuas_inline_diff(&prev, final_text);
+        }
+    }
+
+    fn apply_cuas_inline_cancel(&self) {
+        let focus = unsafe { GetFocus() };
+        let (prev, pinned_hwnd) = {
+            let st = self.state.borrow();
+            let mut slot = st.slot.borrow_mut();
+            (
+                std::mem::take(&mut slot.cuas_inline_text),
+                slot.cuas_inline_hwnd.take(),
+            )
+        };
+        if !prev.is_empty() && (pinned_hwnd.is_none() || pinned_hwnd == Some(focus.0 as isize)) {
+            let _ = self.send_cuas_inline_diff(&prev, "");
+        }
+    }
+
     /// Commit finalized text cleanly across all Windows hosts:
+    /// - CUAS non-inline legacy windows use char-diff `SendInput` (never opening floating popup).
     /// - Single-line text uses pure atomic TSF `CommitAndEnd`.
     /// - Multi-line text (`\n`) cleanly cancels the TSF composition first (eliminating CRLF/ACP desync
     ///   and rich-text `contenteditable`/Lexical rejection), then emits UTF-16 `KEYEVENTF_UNICODE` +
@@ -936,7 +1147,15 @@ impl UltiKeyTextService_Impl {
         left_steps: usize,
         boundary_fallback: Option<char>,
     ) {
+        let in_cuas_inline = !self.state.borrow().slot.borrow().cuas_inline_text.is_empty()
+            || self.should_use_cuas_inline(context);
+
         if !clean_text.contains('\n') {
+            if in_cuas_inline {
+                self.apply_cuas_inline_commit(&clean_text);
+                send_left_arrow_steps(left_steps);
+                return;
+            }
             let _ = self.run_edit(
                 context,
                 TF_ES_SYNC | TF_ES_READWRITE,
@@ -966,13 +1185,17 @@ impl UltiKeyTextService_Impl {
             );
         }
 
-        let _ = self.run_edit(
-            context,
-            TF_ES_SYNC | TF_ES_READWRITE,
-            EditOp::CancelComposition {
-                stale: Rc::new(RefCell::new(false)),
-            },
-        );
+        if in_cuas_inline {
+            self.apply_cuas_inline_cancel();
+        } else {
+            let _ = self.run_edit(
+                context,
+                TF_ES_SYNC | TF_ES_READWRITE,
+                EditOp::CancelComposition {
+                    stale: Rc::new(RefCell::new(false)),
+                },
+            );
+        }
 
         if !send_multiline_via_sendinput(&clean_text) {
             let crlf = clean_text.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -995,8 +1218,18 @@ impl UltiKeyTextService_Impl {
 
     /// Cleanly commit any active word and close any lingering `ITfComposition` on focus loss
     /// (mouse click outside an Explorer Rename box, dialog button click, or Alt+Tab to another app)
-    /// without ever overwriting an already-committed range with empty text.
+    /// without ever overwriting an already-committed range with empty text or sending `SendInput`
+    /// into the newly focused window.
     fn finalize_context_on_blur(&self, context: &ITfContext) {
+        if !self.state.borrow().slot.borrow().cuas_inline_text.is_empty() {
+            // In CUAS inline mode the characters are already committed in the previous window;
+            // NEVER emit SendInput on blur because focus has already moved elsewhere.
+            let mut st = self.state.borrow_mut();
+            st.engine.reset_all();
+            st.macro_buf.clear();
+            st.slot.borrow_mut().clear();
+            return;
+        }
         if self.is_composing() {
             self.commit_if_composing(context, false);
         }
@@ -1097,6 +1330,9 @@ impl UltiKeyTextService_Impl {
             if is_kbdvntc_remapped_vk(vk)
                 && let Some(ch) = vk_to_us_qwerty(vk)
             {
+                if self.should_use_cuas_inline(context) {
+                    return self.send_cuas_inline_diff("", &ch.to_string());
+                }
                 return self
                     .run_edit(
                         context,
@@ -1144,6 +1380,10 @@ impl UltiKeyTextService_Impl {
                     }
                 };
                 if next_text.is_empty() {
+                    if !self.state.borrow().slot.borrow().cuas_inline_text.is_empty() {
+                        self.apply_cuas_inline_cancel();
+                        return true;
+                    }
                     let stale = Rc::new(RefCell::new(false));
                     let _ = self.run_edit(
                         context,
@@ -1160,17 +1400,27 @@ impl UltiKeyTextService_Impl {
                         return false;
                     }
                 } else {
+                    if !self.state.borrow().slot.borrow().cuas_inline_text.is_empty() {
+                        let _ = self.apply_cuas_inline_update(&next_text);
+                        return true;
+                    }
                     let underline = self.state.borrow().app_cfg.composition_underline;
                     let stale = Rc::new(RefCell::new(false));
+                    let switched_to_cuas_inline = Rc::new(RefCell::new(false));
                     let _ = self.run_edit(
                         context,
                         TF_ES_SYNC | TF_ES_READWRITE,
                         EditOp::UpdateComposition {
-                            text: next_text,
+                            text: next_text.clone(),
                             underline,
                             stale: stale.clone(),
+                            switched_to_cuas_inline: switched_to_cuas_inline.clone(),
                         },
                     );
+                    if *switched_to_cuas_inline.borrow() {
+                        let _ = self.apply_cuas_inline_update(&next_text);
+                        return true;
+                    }
                     if *stale.borrow() {
                         // Caret moved away in no-underline mode: drop stale buffer and pass Backspace through
                         let mut st = self.state.borrow_mut();
@@ -1229,11 +1479,16 @@ impl UltiKeyTextService_Impl {
         // 3. Printable US-QWERTY key (word/macro char OR guarded number-row/bracket key)
         if let Some(ch) = vk_to_us_qwerty(vk) {
             let focused_edit_has_sel = win32_edit_has_selection(unsafe { GetFocus() });
+            let cuas_inline = self.should_use_cuas_inline(context);
             // Native TSF committed-word re-editing ("sửa dấu từ đã gõ") for both Telex & VNI:
             // when starting fresh right after an existing Vietnamese word (e.g. cursor moved
             // or Backspace deleted space after `hoa` / `duoc` / `mà`), re-hydrate it if `ch`
             // genuinely transforms the word (`hoa`+`f` -> `hoà`, VNI `hoa`+`1` -> `hoá`).
-            if !self.is_composing() && !focused_edit_has_sel && self.can_rehydrate_key(ch) {
+            if !cuas_inline
+                && !self.is_composing()
+                && !focused_edit_has_sel
+                && self.can_rehydrate_key(ch)
+            {
                 let prev_slot = Rc::new(RefCell::new(None));
                 let _ = self.run_edit(
                     context,
@@ -1289,20 +1544,32 @@ impl UltiKeyTextService_Impl {
                     };
                     (text, ul)
                 };
+                if cuas_inline {
+                    if !self.apply_cuas_inline_update(&rendered) {
+                        let mut st = self.state.borrow_mut();
+                        st.engine.reset();
+                        st.macro_buf.clear();
+                        st.slot.borrow_mut().clear();
+                        return false;
+                    }
+                    return true;
+                }
                 // Only pre-clear Win32 Edit selections for underlined CUAS compositions; no-underline
                 // direct mode replaces any selection in a single EM_REPLACESEL (preserving Ctrl+Z undo).
                 if !was_composing && underline {
                     clear_focused_win32_edit_selection();
                 }
                 let stale = Rc::new(RefCell::new(false));
+                let switched_to_cuas_inline = Rc::new(RefCell::new(false));
                 if self
                     .run_edit(
                         context,
                         TF_ES_SYNC | TF_ES_READWRITE,
                         EditOp::UpdateComposition {
-                            text: rendered,
+                            text: rendered.clone(),
                             underline,
                             stale: stale.clone(),
+                            switched_to_cuas_inline: switched_to_cuas_inline.clone(),
                         },
                     )
                     .is_err()
@@ -1312,6 +1579,16 @@ impl UltiKeyTextService_Impl {
                     st.macro_buf.clear();
                     st.slot.borrow_mut().clear();
                     return false;
+                }
+                if *switched_to_cuas_inline.borrow() {
+                    if !self.apply_cuas_inline_update(&rendered) {
+                        let mut st = self.state.borrow_mut();
+                        st.engine.reset();
+                        st.macro_buf.clear();
+                        st.slot.borrow_mut().clear();
+                        return false;
+                    }
+                    return true;
                 }
                 if *stale.borrow() {
                     // Caret moved mid-word in no-underline mode (e.g. mouse click inside same control):
@@ -1350,18 +1627,27 @@ impl UltiKeyTextService_Impl {
                         clear_focused_win32_edit_selection();
                     }
                     let stale2 = Rc::new(RefCell::new(false));
+                    let switched2 = Rc::new(RefCell::new(false));
                     if self
                         .run_edit(
                             context,
                             TF_ES_SYNC | TF_ES_READWRITE,
                             EditOp::UpdateComposition {
-                                text: fresh_rendered,
+                                text: fresh_rendered.clone(),
                                 underline,
                                 stale: stale2,
+                                switched_to_cuas_inline: switched2.clone(),
                             },
                         )
                         .is_err()
                     {
+                        let mut st = self.state.borrow_mut();
+                        st.engine.reset();
+                        st.macro_buf.clear();
+                        st.slot.borrow_mut().clear();
+                        return false;
+                    }
+                    if *switched2.borrow() && !self.apply_cuas_inline_update(&fresh_rendered) {
                         let mut st = self.state.borrow_mut();
                         st.engine.reset();
                         st.macro_buf.clear();
@@ -1382,6 +1668,9 @@ impl UltiKeyTextService_Impl {
                     return true;
                 } else {
                     self.state.borrow_mut().engine.commit_with_boundary(ch);
+                    if cuas_inline {
+                        return self.send_cuas_inline_diff("", &ch.to_string());
+                    }
                     return self
                         .run_edit(
                             context,
@@ -1660,36 +1949,37 @@ impl ITfKeyEventSink_Impl for UltiKeyTextService_Impl {
         lparam: LPARAM,
     ) -> Result<BOOL> {
         guard("OnTestKeyDown", || {
+            let vk = wparam.0 as u16;
+            if self.is_synthetic_key_event(vk, true) {
+                return Ok(BOOL(0));
+            }
             let eat = self.should_eat_key(pic.as_ref(), wparam, lparam);
-            if !eat {
-                let vk = wparam.0 as u16;
-                if !is_standalone_modifier_vk(vk) {
-                    if self.is_composing() {
-                        if let Some(ctx) = pic.as_ref() {
-                            // Finalize active word before passing Enter/Tab/Arrows/Esc/Ctrl+* through.
-                            // Only expand macros on Enter/Tab — NEVER on Esc, arrows, or Ctrl chords.
-                            let allow_macro = !UltiKeyTextService::is_modifier_down()
-                                && (vk == VK_RETURN.0 || vk == VK_TAB.0);
-                            self.commit_if_composing(ctx, allow_macro);
-                        }
-                    } else if !UltiKeyTextService::is_modifier_down() {
-                        // Update cross-delimiter token context for non-eaten boundary keys
-                        // (e.g., Space clears code passthrough; leading `/`, `\`, `:`, `.` sets it).
-                        let mut st = self.state.borrow_mut();
-                        if vk == VK_SPACE.0 {
-                            st.engine.commit_with_boundary(' ');
-                        } else if (0x60..=0x69).contains(&vk) {
-                            // Numpad 0..9: update digit-attached context (`0xDEAD`, `100ms`) without eating the key.
-                            let digit = (b'0' + (vk - 0x60) as u8) as char;
-                            st.engine.commit_with_boundary(digit);
-                        } else if let Some(ch) = vk_to_us_qwerty(vk) {
-                            st.engine.commit_with_boundary(ch);
-                        } else {
-                            st.engine.reset_all();
-                        }
-                    } else {
-                        self.state.borrow_mut().engine.reset_all();
+            if !eat && !is_standalone_modifier_vk(vk) {
+                if self.is_composing() {
+                    if let Some(ctx) = pic.as_ref() {
+                        // Finalize active word before passing Enter/Tab/Arrows/Esc/Ctrl+* through.
+                        // Only expand macros on Enter/Tab — NEVER on Esc, arrows, or Ctrl chords.
+                        let allow_macro = !UltiKeyTextService::is_modifier_down()
+                            && (vk == VK_RETURN.0 || vk == VK_TAB.0);
+                        self.commit_if_composing(ctx, allow_macro);
                     }
+                } else if !UltiKeyTextService::is_modifier_down() {
+                    // Update cross-delimiter token context for non-eaten boundary keys
+                    // (e.g., Space clears code passthrough; leading `/`, `\`, `:`, `.` sets it).
+                    let mut st = self.state.borrow_mut();
+                    if vk == VK_SPACE.0 {
+                        st.engine.commit_with_boundary(' ');
+                    } else if (0x60..=0x69).contains(&vk) {
+                        // Numpad 0..9: update digit-attached context (`0xDEAD`, `100ms`) without eating the key.
+                        let digit = (b'0' + (vk - 0x60) as u8) as char;
+                        st.engine.commit_with_boundary(digit);
+                    } else if let Some(ch) = vk_to_us_qwerty(vk) {
+                        st.engine.commit_with_boundary(ch);
+                    } else {
+                        st.engine.reset_all();
+                    }
+                } else {
+                    self.state.borrow_mut().engine.reset_all();
                 }
             }
             Ok(BOOL::from(eat))
@@ -1712,6 +2002,9 @@ impl ITfKeyEventSink_Impl for UltiKeyTextService_Impl {
         lparam: LPARAM,
     ) -> Result<BOOL> {
         guard("OnKeyDown", || {
+            if self.is_synthetic_key_event(wparam.0 as u16, true) {
+                return Ok(BOOL(0));
+            }
             let Some(ctx) = pic.as_ref() else {
                 return Ok(BOOL(0));
             };

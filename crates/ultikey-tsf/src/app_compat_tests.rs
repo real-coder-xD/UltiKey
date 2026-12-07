@@ -2181,3 +2181,192 @@ fn deep_audit_regressions_tsf_com_macros_and_win32_edit() {
         assert_eq!(err.code(), E_INVALIDARG);
     }
 }
+
+#[test]
+fn cuas_floating_transitory_extension_bypasses_start_composition_and_guards_synthetic_keys() {
+    use crate::edit_session::is_transitory_floating_context;
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::TextServices::{
+        GUID_COMPARTMENT_TRANSITORYEXTENSION, ITfCompartmentMgr,
+    };
+
+    // 1. Char-level diff & synthetic SendInput event stamping (`ULTIKEY_SYNTHETIC_EXTRA_INFO`)
+    assert_eq!(compute_char_diff("", "t"), (0, "t"));
+    assert_eq!(compute_char_diff("t", "ti"), (0, "i"));
+    assert_eq!(compute_char_diff("tiêng", "tiếng"), (3, "ếng"));
+    assert_eq!(compute_char_diff("tiếng", "tiếng"), (0, ""));
+    assert_eq!(compute_char_diff("a😀", "a😂"), (1, "😂"));
+
+    let (ev_noop, del_noop) = build_cuas_inline_diff_events("tiếng", "tiếng");
+    assert!(ev_noop.is_empty());
+    assert_eq!(del_noop, 0);
+
+    let (ev_diff, del_diff) = build_cuas_inline_diff_events("tiêng", "tiếng");
+    assert_eq!(del_diff, 3);
+    // 3 Backspace pairs (6) + 3 BMP Unicode pairs (6) = 12 events, all tagged with ULTIKEY_SYNTHETIC_EXTRA_INFO
+    assert_eq!(ev_diff.len(), 12);
+    for inp in &ev_diff {
+        let extra = unsafe { inp.Anonymous.ki.dwExtraInfo };
+        assert_eq!(extra, ULTIKEY_SYNTHETIC_EXTRA_INFO);
+    }
+
+    // 2. Native TSF & RichEdit50W must NEVER be misclassified as floating transitory popups
+    {
+        let h_native = TsfHarness::new_tsf_native(true);
+        assert!(
+            !is_transitory_floating_context(&h_native.context),
+            "native TSF must not trigger floating transitory fallback"
+        );
+    }
+    {
+        let h_re = TsfHarness::new_richedit50w("", true);
+        assert!(
+            !is_transitory_floating_context(&h_re.context),
+            "RICHEDIT50W must not trigger floating transitory fallback"
+        );
+    }
+
+    // 3. DocumentMgr with GUID_COMPARTMENT_TRANSITORYEXTENSION = TF_TRANSITORYEXTENSION_FLOATING (1)
+    //    must be detected immediately and NEVER open ITfComposition (preventing Windows' green-arrow box)
+    {
+        let h = TsfHarness::new_tsf_native(true);
+        let mgr: ITfCompartmentMgr = h.doc_mgr.cast().expect("ITfCompartmentMgr");
+        let comp = unsafe {
+            mgr.GetCompartment(&GUID_COMPARTMENT_TRANSITORYEXTENSION)
+                .expect("GUID_COMPARTMENT_TRANSITORYEXTENSION")
+        };
+        let floating = VARIANT::from(1i32); // TF_TRANSITORYEXTENSION_FLOATING
+        unsafe {
+            comp.SetValue(h.tid, &floating)
+                .expect("SetValue TF_TRANSITORYEXTENSION_FLOATING");
+        }
+        assert!(
+            is_transitory_floating_context(&h.context),
+            "TF_TRANSITORYEXTENSION_FLOATING must be detected before StartComposition"
+        );
+
+        // Capture CUAS SendInput events deterministically without injecting into the live desktop,
+        // and replay every VK_BACK + KEYEVENTF_UNICODE event into a virtual screen buffer!
+        TEST_CUAS_INPUT_CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        let replay_captured = || -> String {
+            let events = TEST_CUAS_INPUT_CAPTURE.with(|c| {
+                c.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default()
+            });
+            let mut u16_buf: Vec<u16> = Vec::new();
+            for inp in events {
+                let ki = unsafe { inp.Anonymous.ki };
+                assert_eq!(ki.dwExtraInfo, ULTIKEY_SYNTHETIC_EXTRA_INFO);
+                if (ki.dwFlags & KEYEVENTF_KEYUP) != KEYBD_EVENT_FLAGS(0) {
+                    continue;
+                }
+                if (ki.dwFlags & KEYEVENTF_UNICODE) != KEYBD_EVENT_FLAGS(0) {
+                    u16_buf.push(ki.wScan);
+                } else if ki.wVk == VK_BACK {
+                    u16_buf.pop();
+                }
+            }
+            String::from_utf16_lossy(&u16_buf)
+        };
+
+        // Even with underline=true, typing must NOT open any ITfComposition (which triggers the green-arrow box)
+        let key_sink: ITfKeyEventSink =
+            ComObjectInterface::<ITfKeyEventSink>::as_interface_ref(&*h.svc).to_owned();
+        for vk in [b'T' as u16, b'I' as u16, b'E' as u16, b'E' as u16, b'N' as u16, b'G' as u16, b'S' as u16] {
+            let eat = unsafe {
+                key_sink
+                    .OnTestKeyDown(&h.context, WPARAM(vk as usize), LPARAM(0))
+                    .expect("OnTestKeyDown")
+                    .as_bool()
+            };
+            assert!(eat);
+            let _ = unsafe {
+                key_sink
+                    .OnKeyDown(&h.context, WPARAM(vk as usize), LPARAM(0))
+                    .expect("OnKeyDown")
+            };
+            assert_eq!(
+                h.open_compositions(),
+                0,
+                "floating transitory context must NEVER open an ITfComposition"
+            );
+        }
+        assert_eq!(h.svc.state.borrow().slot.borrow().cuas_inline_text, "tiếng");
+
+        // 4. Synthetic VK_PACKET (from KEYEVENTF_UNICODE) MUST pass through OnTestKeyDown untouched
+        //    without committing or resetting the active composition!
+        let eat_packet = unsafe {
+            key_sink
+                .OnTestKeyDown(&h.context, WPARAM(VK_PACKET.0 as usize), LPARAM(0))
+                .expect("OnTestKeyDown VK_PACKET")
+                .as_bool()
+        };
+        assert!(!eat_packet, "VK_PACKET must pass through untouched");
+        assert!(
+            h.svc.is_composing(),
+            "VK_PACKET must NEVER commit/clear active composition"
+        );
+        assert_eq!(h.svc.state.borrow().slot.borrow().cuas_inline_text, "tiếng");
+
+        // 5. Fallback pending synthetic VK_BACK counter passes synthetic Backspaces through without
+        //    eating them, then eats the next genuine user Backspace cleanly
+        {
+            let mut st = h.svc.state.borrow_mut();
+            st.synthetic_backspaces_pending = 2;
+            st.synthetic_backspaces_deadline = Some(Instant::now() + Duration::from_secs(5));
+        }
+        for _ in 0..2 {
+            let eat_bs = unsafe {
+                key_sink
+                    .OnTestKeyDown(&h.context, WPARAM(VK_BACK.0 as usize), LPARAM(0))
+                    .expect("OnTestKeyDown synthetic VK_BACK")
+                    .as_bool()
+            };
+            assert!(!eat_bs, "pending synthetic VK_BACK must pass through");
+        }
+        assert_eq!(h.svc.state.borrow().slot.borrow().cuas_inline_text, "tiếng");
+        let eat_real_bs = unsafe {
+            key_sink
+                .OnTestKeyDown(&h.context, WPARAM(VK_BACK.0 as usize), LPARAM(0))
+                .expect("OnTestKeyDown real VK_BACK")
+                .as_bool()
+        };
+        assert!(eat_real_bs, "genuine user VK_BACK after synthetic ones must be eaten");
+
+        // Commit via Space and verify the replayed virtual app screen received exact `"tiếng "`!
+        let _ = unsafe {
+            key_sink
+                .OnKeyDown(&h.context, WPARAM(VK_SPACE.0 as usize), LPARAM(0))
+                .expect("OnKeyDown Space")
+        };
+        assert_eq!(replay_captured(), "tiếng ");
+
+        // Type English auto-restore word `telex ` and verify backspaces restore `"telex "` cleanly!
+        for vk in [b'T' as u16, b'E' as u16, b'L' as u16, b'E' as u16, b'X' as u16, VK_SPACE.0] {
+            let _ = unsafe {
+                key_sink
+                    .OnKeyDown(&h.context, WPARAM(vk as usize), LPARAM(0))
+                    .expect("OnKeyDown telex")
+            };
+        }
+        assert_eq!(replay_captured(), "telex ");
+
+        // 6. Blur in CUAS inline mode clears state cleanly and emits ZERO SendInput events
+        for vk in [b'V' as u16, b'I' as u16, b'E' as u16, b'E' as u16, b'T' as u16, b'J' as u16] {
+            let _ = unsafe {
+                key_sink
+                    .OnKeyDown(&h.context, WPARAM(vk as usize), LPARAM(0))
+                    .expect("OnKeyDown viet")
+            };
+        }
+        assert_eq!(replay_captured(), "việt");
+        h.svc.finalize_context_on_blur(&h.context);
+        assert!(!h.svc.is_composing());
+        assert!(h.svc.state.borrow().slot.borrow().cuas_inline_text.is_empty());
+        assert_eq!(
+            replay_captured(),
+            "",
+            "blur in CUAS inline mode must NEVER emit SendInput into the newly focused window"
+        );
+        TEST_CUAS_INPUT_CAPTURE.with(|c| *c.borrow_mut() = None);
+    }
+}
