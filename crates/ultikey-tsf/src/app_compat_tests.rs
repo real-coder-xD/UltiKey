@@ -2369,4 +2369,61 @@ fn cuas_floating_transitory_extension_bypasses_start_composition_and_guards_synt
         );
         TEST_CUAS_INPUT_CAPTURE.with(|c| *c.borrow_mut() = None);
     }
+
+    // 7. Dedicated class matchers for msctf.dll's exact floating box classes (`MSCTFIME Composition`,
+    //    `DefaultCompositionWindow`) and async keystroke-#2 recovery when the popup spawns after
+    //    keystroke #1's RequestEditSession returns (e.g. Qt/Telegram/Java/game CUAS windows).
+    {
+        use crate::edit_session::{is_dedicated_comp_popup_class, is_floating_ime_window_class};
+        assert!(is_dedicated_comp_popup_class("MSCTFIME Composition"));
+        assert!(is_dedicated_comp_popup_class("DefaultCompositionWindow"));
+        assert!(!is_dedicated_comp_popup_class("CiceroUIWndFrame"));
+        assert!(is_floating_ime_window_class("MSCTFIME Composition"));
+        assert!(is_floating_ime_window_class("DefaultCompositionWindow"));
+        assert!(is_floating_ime_window_class("CiceroUIWndFrame"));
+        assert!(is_floating_ime_window_class("MSCTFIME UI"));
+
+        let h = TsfHarness::new_tsf_native(true);
+        TEST_CUAS_INPUT_CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        TEST_FORCE_FLOATING_COMP_POPUP.with(|c| *c.borrow_mut() = false);
+
+        let key_sink: ITfKeyEventSink =
+            ComObjectInterface::<ITfKeyEventSink>::as_interface_ref(&*h.svc).to_owned();
+
+        // Keystroke #1 ('t') starts a TSF composition before msctf.dll paints `MSCTFIME Composition`
+        let _ = unsafe { key_sink.OnKeyDown(&h.context, WPARAM(b'T' as usize), LPARAM(0)) };
+        assert!(h.open_compositions() >= 1);
+
+        // Now msctf.dll asynchronously displays `MSCTFIME Composition` before keystroke #2 ('i')!
+        TEST_FORCE_FLOATING_COMP_POPUP.with(|c| *c.borrow_mut() = true);
+        for vk in [b'I' as u16, b'E' as u16, b'E' as u16, b'N' as u16, b'G' as u16, b'S' as u16, VK_SPACE.0] {
+            let _ = unsafe { key_sink.OnKeyDown(&h.context, WPARAM(vk as usize), LPARAM(0)) };
+            assert_eq!(
+                h.open_compositions(),
+                0,
+                "once MSCTFIME Composition appears, composition must be cancelled immediately"
+            );
+        }
+        TEST_FORCE_FLOATING_COMP_POPUP.with(|c| *c.borrow_mut() = false);
+
+        // Verify ALL characters including keystroke #1 ('t') were emitted inline cleanly with ZERO loss!
+        let events = TEST_CUAS_INPUT_CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default());
+        let mut u16_buf: Vec<u16> = Vec::new();
+        for inp in events {
+            let ki = unsafe { inp.Anonymous.ki };
+            if (ki.dwFlags & KEYEVENTF_KEYUP) != KEYBD_EVENT_FLAGS(0) {
+                continue;
+            }
+            if (ki.dwFlags & KEYEVENTF_UNICODE) != KEYBD_EVENT_FLAGS(0) {
+                u16_buf.push(ki.wScan);
+            } else if ki.wVk == VK_BACK {
+                u16_buf.pop();
+            }
+        }
+        assert_eq!(
+            String::from_utf16_lossy(&u16_buf),
+            "tiếng ",
+            "async MSCTFIME Composition recovery must preserve keystroke #1 and emit full word inline"
+        );
+    }
 }

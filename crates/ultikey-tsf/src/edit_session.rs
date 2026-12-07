@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
@@ -12,14 +12,14 @@ use windows::Win32::UI::TextServices::{
     INSERT_TEXT_AT_SELECTION_FLAGS, ITfCompartmentMgr, ITfComposition, ITfCompositionSink,
     ITfContext, ITfContextComposition, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection,
     ITfRange, TF_AE_NONE, TF_ANCHOR_END, TF_DEFAULT_SELECTION, TF_IAS_QUERYONLY, TF_SELECTION,
-    TF_SELECTIONSTYLE, TS_SS_TRANSITORY,
+    TF_SELECTIONSTYLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetParent, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow, IsWindowVisible,
-    SendMessageW,
+    EnumThreadWindows, FindWindowExW, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetParent,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsChild, IsWindow, IsWindowVisible, SendMessageW,
 };
-use windows_core::{BOOL, Interface, Result, implement};
+use windows_core::{BOOL, Interface, PCWSTR, Result, implement};
 
 const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
@@ -35,7 +35,7 @@ const WIN32_EDIT_LINE_CAP: usize = 4096;
 /// Safety cap for full-text fallback when editing a single line longer than `WIN32_EDIT_LINE_CAP`.
 const WIN32_EDIT_FULL_CAP: usize = 262_144;
 
-fn hwnd_class_name(hwnd: HWND) -> String {
+pub(crate) fn hwnd_class_name(hwnd: HWND) -> String {
     if hwnd.0.is_null() {
         return String::new();
     }
@@ -44,8 +44,44 @@ fn hwnd_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&cls[..len])
 }
 
+/// Matches Windows' built-in floating default IME composition windows created by `msctf.dll`:
+/// - `"MSCTFIME Composition"`: the classic white box with dotted grip + sunken text + green arrow
+/// - `"DefaultCompositionWindow"`: fallback default IME composition window
+/// - `"CiceroUIWndFrame"` / `"MSCTFIME UI"`: TSF Transitory Extension / IME UI frames
 pub(crate) fn is_floating_ime_window_class(cls: &str) -> bool {
-    cls.eq_ignore_ascii_case("CiceroUIWndFrame") || cls.eq_ignore_ascii_case("MSCTFIME UI")
+    cls.eq_ignore_ascii_case("MSCTFIME Composition")
+        || cls.eq_ignore_ascii_case("DefaultCompositionWindow")
+        || cls.eq_ignore_ascii_case("CiceroUIWndFrame")
+        || cls.eq_ignore_ascii_case("MSCTFIME UI")
+}
+
+/// Strictly matches ONLY dedicated floating composition popups (`"MSCTFIME Composition"` and
+/// `"DefaultCompositionWindow"`), which are NEVER used by the Windows Language Bar.
+#[cfg(test)]
+pub(crate) fn is_dedicated_comp_popup_class(cls: &str) -> bool {
+    cls.eq_ignore_ascii_case("MSCTFIME Composition")
+        || cls.eq_ignore_ascii_case("DefaultCompositionWindow")
+}
+
+/// Resolve the focused HWND for floating-popup tracking: prefers `GetFocus()`, falling back to
+/// `context.GetActiveView()?.GetWnd()`.
+pub(crate) fn resolve_target_hwnd(context: &ITfContext) -> HWND {
+    let focus = unsafe { GetFocus() };
+    if !focus.0.is_null() {
+        return focus;
+    }
+    unsafe { context.GetActiveView().ok().and_then(|v| v.GetWnd().ok()) }.unwrap_or_default()
+}
+
+fn is_native_inline_protected_class(cls: &str) -> bool {
+    let lower = cls.to_ascii_lowercase();
+    lower == "edit"
+        || lower.starts_with("richedit")
+        || lower.starts_with("chrome_widgetwin")
+        || lower == "mozillawindowclass"
+        || lower == "_wwg"
+        || lower == "windows.ui.core.corewindow"
+        || lower == "applicationframewindow"
 }
 
 fn hwnd_or_ancestor_is_floating_ime(hwnd: HWND) -> bool {
@@ -65,10 +101,57 @@ fn hwnd_or_ancestor_is_floating_ime(hwnd: HWND) -> bool {
     !root.0.is_null() && root != hwnd && is_floating_ime_window_class(&hwnd_class_name(root))
 }
 
-/// Counts visible Windows TSF/CUAS floating composition windows (`CiceroUIWndFrame` /
-/// `MSCTFIME UI`, the white box with the green "Finalize the string" arrow) currently on this
-/// GUI thread. Comparing before vs after `StartComposition` is immune to any pre-existing
-/// floating Language Bar (`CiceroUIWndFrame`). Runs in <5us.
+/// Checks if the current process has ANY visible `"MSCTFIME Composition"` or
+/// `"DefaultCompositionWindow"` floating box on screen (works across threads in the same process,
+/// takes <2us because `FindWindowExW` filters directly by exact class atom).
+pub(crate) fn has_visible_process_comp_popup() -> bool {
+    const CLASSES: [&[u16]; 2] = [
+        // "MSCTFIME Composition\0"
+        &[
+            b'M' as u16, b'S' as u16, b'C' as u16, b'T' as u16, b'F' as u16, b'I' as u16,
+            b'M' as u16, b'E' as u16, b' ' as u16, b'C' as u16, b'o' as u16, b'm' as u16,
+            b'p' as u16, b'o' as u16, b's' as u16, b'i' as u16, b't' as u16, b'i' as u16,
+            b'o' as u16, b'n' as u16, 0,
+        ],
+        // "DefaultCompositionWindow\0"
+        &[
+            b'D' as u16, b'e' as u16, b'f' as u16, b'a' as u16, b'u' as u16, b'l' as u16,
+            b't' as u16, b'C' as u16, b'o' as u16, b'm' as u16, b'p' as u16, b'o' as u16,
+            b's' as u16, b'i' as u16, b't' as u16, b'i' as u16, b'o' as u16, b'n' as u16,
+            b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, 0,
+        ],
+    ];
+    let my_pid = unsafe { GetCurrentProcessId() };
+    for cls in CLASSES {
+        let mut prev: Option<HWND> = None;
+        while let Ok(hwnd) =
+            unsafe { FindWindowExW(None, prev, PCWSTR(cls.as_ptr()), PCWSTR::null()) }
+        {
+            if hwnd.0.is_null() {
+                break;
+            }
+            prev = Some(hwnd);
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid == my_pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                let mut rc = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok()
+                    && rc.right > rc.left
+                    && rc.bottom > rc.top
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Counts visible Windows TSF/CUAS floating IME windows (`MSCTFIME Composition`,
+/// `DefaultCompositionWindow`, `CiceroUIWndFrame`, `MSCTFIME UI`) currently on this GUI thread.
+/// Comparing before vs after `RequestEditSession` is immune to any pre-existing floating Language Bar.
 pub(crate) fn count_visible_floating_ime_popups_on_thread() -> usize {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
@@ -405,13 +488,20 @@ pub struct CompositionSlot {
     /// pins the exact HWND so blur commits never modify a newly focused control.
     pub direct_edit_hwnd: Option<isize>,
     /// Tracks text currently emitted via CUAS inline `SendInput` fallback on non-inline legacy
-    /// windows (eliminates Windows' floating white green-arrow `CiceroUIWndFrame` popup).
+    /// windows (eliminates Windows' floating white green-arrow `MSCTFIME Composition` popup).
     pub cuas_inline_text: String,
+    /// True while the current in-flight word is pinned to CUAS inline mode (even if `cuas_inline_text`
+    /// is momentarily empty right after cancelling an asynchronously spawned floating popup).
+    pub cuas_inline_active: bool,
     /// Pins the focused HWND that owns `cuas_inline_text` so blur never sends keys to another app.
     pub cuas_inline_hwnd: Option<isize>,
     /// Bounded cache of non-Edit HWNDs on this thread observed spawning a floating IME popup on
     /// `StartComposition`, so subsequent keystrokes/words bypass TSF composition immediately.
     pub floating_popup_hwnds: Vec<isize>,
+    /// Bounded cache of non-native window classes in this process observed spawning a floating
+    /// `MSCTFIME Composition` popup (e.g. `Qt5QWindowIcon`, `SunAwtFrame`), preventing even a
+    /// 1-frame flash on new dialogs of the same app.
+    pub floating_popup_classes: Vec<String>,
     /// Cached TSF `TfGuidAtom` for `GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT` (solid underline).
     pub display_attr_atom: Option<u32>,
 }
@@ -423,8 +513,10 @@ impl CompositionSlot {
             direct_text: String::new(),
             direct_edit_hwnd: None,
             cuas_inline_text: String::new(),
+            cuas_inline_active: false,
             cuas_inline_hwnd: None,
             floating_popup_hwnds: Vec::new(),
+            floating_popup_classes: Vec::new(),
             display_attr_atom: None,
         }
     }
@@ -434,15 +526,38 @@ impl CompositionSlot {
         self.direct_text.clear();
         self.direct_edit_hwnd = None;
         self.cuas_inline_text.clear();
+        self.cuas_inline_active = false;
         self.cuas_inline_hwnd = None;
     }
 
     pub fn is_known_floating_hwnd(&self, hwnd: HWND) -> bool {
-        !hwnd.0.is_null() && self.floating_popup_hwnds.contains(&(hwnd.0 as isize))
+        if hwnd.0.is_null() {
+            return false;
+        }
+        if self.floating_popup_hwnds.contains(&(hwnd.0 as isize)) {
+            return true;
+        }
+        if !self.floating_popup_classes.is_empty() {
+            let cls = hwnd_class_name(hwnd);
+            if !cls.is_empty()
+                && !is_native_inline_protected_class(&cls)
+                && self
+                    .floating_popup_classes
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&cls))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn remember_floating_hwnd(&mut self, hwnd: HWND) {
         if hwnd.0.is_null() || is_win32_edit_hwnd(hwnd) || is_richedit_hwnd(hwnd) {
+            return;
+        }
+        let cls = hwnd_class_name(hwnd);
+        if is_native_inline_protected_class(&cls) {
             return;
         }
         let raw = hwnd.0 as isize;
@@ -452,6 +567,17 @@ impl CompositionSlot {
             }
             self.floating_popup_hwnds.push(raw);
         }
+        if !cls.is_empty()
+            && !self
+                .floating_popup_classes
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&cls))
+        {
+            if self.floating_popup_classes.len() >= 8 {
+                self.floating_popup_classes.remove(0);
+            }
+            self.floating_popup_classes.push(cls);
+        }
     }
 }
 
@@ -460,10 +586,6 @@ pub enum EditOp {
         text: String,
         underline: bool,
         stale: Rc<RefCell<bool>>,
-        /// Set to `true` if `StartComposition` caused Windows to pop up a floating `CiceroUIWndFrame`
-        /// / `MSCTFIME UI` window — the composition is immediately aborted and the caller switches
-        /// to CUAS inline `SendInput` delivery for this HWND.
-        switched_to_cuas_inline: Rc<RefCell<bool>>,
     },
     CommitAndEnd {
         final_text: String,
@@ -521,8 +643,7 @@ impl ITfEditSession_Impl for UltiKeyEditSession_Impl {
                 text,
                 underline,
                 stale,
-                switched_to_cuas_inline,
-            } => self.do_update_composition(ec, text, *underline, stale, switched_to_cuas_inline),
+            } => self.do_update_composition(ec, text, *underline, stale),
             EditOp::CommitAndEnd {
                 final_text,
                 boundary_fallback,
@@ -779,7 +900,6 @@ impl UltiKeyEditSession_Impl {
         text: &str,
         underline: bool,
         stale: &Rc<RefCell<bool>>,
-        switched_to_cuas_inline: &Rc<RefCell<bool>>,
     ) -> Result<()> {
         let (has_open_comp, has_direct_word) = {
             let slot = self.slot.borrow();
@@ -793,46 +913,12 @@ impl UltiKeyEditSession_Impl {
                 slot.direct_text.clear();
                 slot.direct_edit_hwnd = None;
             }
-            let check_floating_popup = !has_open_comp && {
-                let focus = unsafe { GetFocus() };
-                !is_win32_edit_hwnd(focus)
-                    && !is_richedit_hwnd(focus)
-                    && unsafe { self.context.GetStatus() }
-                        .is_ok_and(|s| (s.dwStaticFlags & TS_SS_TRANSITORY) != 0)
-            };
-            let popups_before = if check_floating_popup {
-                count_visible_floating_ime_popups_on_thread()
-            } else {
-                0
-            };
-
             let comp = self.ensure_composition(ec)?;
             let range = unsafe { comp.GetRange()? };
             let wide: Vec<u16> = text.encode_utf16().collect();
             unsafe {
                 range.SetText(ec, 0, &wide)?;
             }
-
-            if check_floating_popup
-                && (is_transitory_floating_context(&self.context)
-                    || count_visible_floating_ime_popups_on_thread() > popups_before)
-            {
-                // Host spawned Windows' floating green-arrow `CiceroUIWndFrame`/`MSCTFIME UI` box:
-                // cancel this TSF composition immediately, remember the HWND, and let caller emit
-                // directly inline via `SendInput` so the popup never appears again on this window.
-                self.clear_composition_underline_attr(ec, &range);
-                unsafe {
-                    let _ = range.SetText(ec, 0, &[]);
-                    let _ = comp.EndComposition(ec);
-                }
-                let focus = unsafe { GetFocus() };
-                let mut slot = self.slot.borrow_mut();
-                slot.composition = None;
-                slot.remember_floating_hwnd(focus);
-                *switched_to_cuas_inline.borrow_mut() = true;
-                return Ok(());
-            }
-
             self.apply_composition_underline_attr(ec, &range);
             return self.set_caret_at_range_end(ec, &range);
         }
