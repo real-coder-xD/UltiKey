@@ -5,8 +5,8 @@ use crate::display_attr::{
 };
 use crate::edit_session::{
     CompositionSlot, EditOp, UltiKeyEditSession, clear_focused_win32_edit_selection,
-    count_visible_floating_ime_popups_on_thread, has_visible_process_comp_popup, hwnd_class_name,
-    is_richedit_hwnd, is_transitory_floating_context, is_win32_edit_hwnd, resolve_target_hwnd,
+    count_visible_floating_ime_popups_global, has_visible_dedicated_comp_popup, hwnd_class_name,
+    is_transitory_floating_context, is_win32_edit_hwnd, resolve_target_hwnd,
     win32_edit_has_selection,
 };
 #[cfg(test)]
@@ -372,6 +372,7 @@ pub(crate) fn build_multiline_sendinput_events(text: &str) -> Vec<INPUT> {
 thread_local! {
     static TEST_CUAS_INPUT_CAPTURE: RefCell<Option<Vec<INPUT>>> = const { RefCell::new(None) };
     static TEST_FORCE_FLOATING_COMP_POPUP: RefCell<bool> = const { RefCell::new(false) };
+    static TEST_EXTRA_FLOATING_POPUP_COUNT: RefCell<usize> = const { RefCell::new(0) };
 }
 
 fn process_has_visible_comp_popup() -> bool {
@@ -379,7 +380,15 @@ fn process_has_visible_comp_popup() -> bool {
     if TEST_FORCE_FLOATING_COMP_POPUP.with(|c| *c.borrow()) {
         return true;
     }
-    has_visible_process_comp_popup()
+    has_visible_dedicated_comp_popup()
+}
+
+fn desktop_floating_ime_popup_count() -> usize {
+    #[cfg(test)]
+    let extra = TEST_EXTRA_FLOATING_POPUP_COUNT.with(|c| *c.borrow());
+    #[cfg(not(test))]
+    let extra = 0usize;
+    count_visible_floating_ime_popups_global().saturating_add(extra)
 }
 
 fn dispatch_cuas_sendinput(inputs: &[INPUT]) -> bool {
@@ -1088,8 +1097,8 @@ impl UltiKeyTextService_Impl {
         true
     }
 
-    fn apply_cuas_inline_update(&self, next_text: &str) -> bool {
-        let focus = unsafe { GetFocus() };
+    fn apply_cuas_inline_update(&self, context: &ITfContext, next_text: &str) -> bool {
+        let focus = resolve_target_hwnd(context);
         let prev = {
             let st = self.state.borrow();
             let mut slot = st.slot.borrow_mut();
@@ -1116,8 +1125,8 @@ impl UltiKeyTextService_Impl {
         true
     }
 
-    fn apply_cuas_inline_commit(&self, final_text: &str) {
-        let focus = unsafe { GetFocus() };
+    fn apply_cuas_inline_commit(&self, context: &ITfContext, final_text: &str) {
+        let focus = resolve_target_hwnd(context);
         let (prev, pinned_hwnd) = {
             let st = self.state.borrow();
             let mut slot = st.slot.borrow_mut();
@@ -1134,8 +1143,8 @@ impl UltiKeyTextService_Impl {
         }
     }
 
-    fn apply_cuas_inline_cancel(&self) {
-        let focus = unsafe { GetFocus() };
+    fn apply_cuas_inline_cancel(&self, context: &ITfContext) {
+        let focus = resolve_target_hwnd(context);
         let (prev, pinned_hwnd) = {
             let st = self.state.borrow();
             let mut slot = st.slot.borrow_mut();
@@ -1150,26 +1159,40 @@ impl UltiKeyTextService_Impl {
         }
     }
 
+    /// Record the global visible IME popup baseline right before the first underlined edit of a
+    /// word so both sync (post-`RequestEditSession`) and async (keystroke #2+) checks detect any
+    /// newly popped `MSCTFIME Composition` / `DefaultCompositionWindow` / `CiceroUIWndFrame` / `IME`.
+    fn capture_word_popup_baseline_if_needed(&self, underline: bool) -> Option<usize> {
+        if !underline {
+            return None;
+        }
+        let st = self.state.borrow();
+        let mut slot = st.slot.borrow_mut();
+        if slot.popups_before_word_start.is_none() {
+            slot.popups_before_word_start = Some(desktop_floating_ime_popup_count());
+        }
+        slot.popups_before_word_start
+    }
+
     /// Cancels an active TSF composition if Windows spawned a visible floating IME popup
-    /// (`MSCTFIME Composition` / `DefaultCompositionWindow` / new `CiceroUIWndFrame`) and
+    /// (`MSCTFIME Composition` / `DefaultCompositionWindow` / new `CiceroUIWndFrame` / `IME`) and
     /// caches the focused HWND + window class so future keystrokes bypass `StartComposition`.
-    fn abort_floating_comp_popup_if_present(
-        &self,
-        context: &ITfContext,
-        popups_before: Option<usize>,
-    ) -> bool {
-        let has_open_comp = self.state.borrow().slot.borrow().composition.is_some();
+    fn abort_floating_comp_popup_if_present(&self, context: &ITfContext) -> bool {
+        let (has_open_comp, popups_before) = {
+            let st = self.state.borrow();
+            let slot = st.slot.borrow();
+            (slot.composition.is_some(), slot.popups_before_word_start)
+        };
         if !has_open_comp {
             return false;
         }
         let focus = resolve_target_hwnd(context);
-        if is_win32_edit_hwnd(focus) || is_richedit_hwnd(focus) {
-            return false;
-        }
+        let popups_now = popups_before.map(|_| desktop_floating_ime_popup_count());
         let detected = process_has_visible_comp_popup()
             || is_transitory_floating_context(context)
             || popups_before
-                .is_some_and(|before| count_visible_floating_ime_popups_on_thread() > before);
+                .zip(popups_now)
+                .is_some_and(|(before, now)| now > before);
         if !detected {
             return false;
         }
@@ -1189,6 +1212,7 @@ impl UltiKeyTextService_Impl {
             slot.direct_edit_hwnd = None;
             slot.cuas_inline_text.clear();
             slot.cuas_inline_active = true;
+            slot.popups_before_word_start = None;
             slot.cuas_inline_hwnd = if focus.0.is_null() {
                 None
             } else {
@@ -1204,7 +1228,7 @@ impl UltiKeyTextService_Impl {
                 "ultikey-tsf",
                 host_exe.as_deref(),
                 &format!(
-                    "Detected floating IME composition popup on hwnd={:?} class={cls:?}; switched to CUAS inline mode",
+                    "Detected floating IME composition popup on hwnd={:?} class={cls:?} (before={popups_before:?}, now={popups_now:?}); switched to CUAS inline mode",
                     focus.0
                 ),
             );
@@ -1230,7 +1254,7 @@ impl UltiKeyTextService_Impl {
 
         if !clean_text.contains('\n') {
             if in_cuas_inline {
-                self.apply_cuas_inline_commit(&clean_text);
+                self.apply_cuas_inline_commit(context, &clean_text);
                 send_left_arrow_steps(left_steps);
                 return;
             }
@@ -1264,7 +1288,7 @@ impl UltiKeyTextService_Impl {
         }
 
         if in_cuas_inline {
-            self.apply_cuas_inline_cancel();
+            self.apply_cuas_inline_cancel(context);
         } else {
             let _ = self.run_edit(
                 context,
@@ -1425,10 +1449,10 @@ impl UltiKeyTextService_Impl {
         }
 
         // 0. If Windows asynchronously popped up `MSCTFIME Composition` / `DefaultCompositionWindow`
-        //    after the previous keystroke returned, abort that composition immediately and switch
-        //    this window to CUAS inline mode so the current keystroke recovers cleanly with zero loss.
+        //    / `CiceroUIWndFrame` after the previous keystroke returned, abort that composition
+        //    immediately and switch this window to CUAS inline mode with zero lost characters.
         if self.is_composing() {
-            let _ = self.abort_floating_comp_popup_if_present(context, None);
+            let _ = self.abort_floating_comp_popup_if_present(context);
         }
 
         // 0b. Esc during a transformed Vietnamese composition restores exact raw ASCII keystrokes
@@ -1468,7 +1492,7 @@ impl UltiKeyTextService_Impl {
                     if !self.state.borrow().slot.borrow().cuas_inline_text.is_empty()
                         || self.should_use_cuas_inline(context)
                     {
-                        self.apply_cuas_inline_cancel();
+                        self.apply_cuas_inline_cancel(context);
                         return true;
                     }
                     let stale = Rc::new(RefCell::new(false));
@@ -1490,15 +1514,11 @@ impl UltiKeyTextService_Impl {
                     if !self.state.borrow().slot.borrow().cuas_inline_text.is_empty()
                         || self.should_use_cuas_inline(context)
                     {
-                        let _ = self.apply_cuas_inline_update(&next_text);
+                        let _ = self.apply_cuas_inline_update(context, &next_text);
                         return true;
                     }
                     let underline = self.state.borrow().app_cfg.composition_underline;
-                    let popups_before = if underline {
-                        Some(count_visible_floating_ime_popups_on_thread())
-                    } else {
-                        None
-                    };
+                    let _ = self.capture_word_popup_baseline_if_needed(underline);
                     let stale = Rc::new(RefCell::new(false));
                     let _ = self.run_edit(
                         context,
@@ -1509,8 +1529,8 @@ impl UltiKeyTextService_Impl {
                             stale: stale.clone(),
                         },
                     );
-                    if self.abort_floating_comp_popup_if_present(context, popups_before) {
-                        let _ = self.apply_cuas_inline_update(&next_text);
+                    if self.abort_floating_comp_popup_if_present(context) {
+                        let _ = self.apply_cuas_inline_update(context, &next_text);
                         return true;
                     }
                     if *stale.borrow() {
@@ -1637,7 +1657,7 @@ impl UltiKeyTextService_Impl {
                     (text, ul)
                 };
                 if cuas_inline {
-                    if !self.apply_cuas_inline_update(&rendered) {
+                    if !self.apply_cuas_inline_update(context, &rendered) {
                         let mut st = self.state.borrow_mut();
                         st.engine.reset();
                         st.macro_buf.clear();
@@ -1651,11 +1671,7 @@ impl UltiKeyTextService_Impl {
                 if !was_composing && underline {
                     clear_focused_win32_edit_selection();
                 }
-                let popups_before = if underline {
-                    Some(count_visible_floating_ime_popups_on_thread())
-                } else {
-                    None
-                };
+                let _ = self.capture_word_popup_baseline_if_needed(underline);
                 let stale = Rc::new(RefCell::new(false));
                 if self
                     .run_edit(
@@ -1675,8 +1691,8 @@ impl UltiKeyTextService_Impl {
                     st.slot.borrow_mut().clear();
                     return false;
                 }
-                if self.abort_floating_comp_popup_if_present(context, popups_before) {
-                    if !self.apply_cuas_inline_update(&rendered) {
+                if self.abort_floating_comp_popup_if_present(context) {
+                    if !self.apply_cuas_inline_update(context, &rendered) {
                         let mut st = self.state.borrow_mut();
                         st.engine.reset();
                         st.macro_buf.clear();
@@ -1721,11 +1737,7 @@ impl UltiKeyTextService_Impl {
                     if underline {
                         clear_focused_win32_edit_selection();
                     }
-                    let popups_before2 = if underline {
-                        Some(count_visible_floating_ime_popups_on_thread())
-                    } else {
-                        None
-                    };
+                    let _ = self.capture_word_popup_baseline_if_needed(underline);
                     let stale2 = Rc::new(RefCell::new(false));
                     if self
                         .run_edit(
@@ -1745,8 +1757,8 @@ impl UltiKeyTextService_Impl {
                         st.slot.borrow_mut().clear();
                         return false;
                     }
-                    if self.abort_floating_comp_popup_if_present(context, popups_before2)
-                        && !self.apply_cuas_inline_update(&fresh_rendered)
+                    if self.abort_floating_comp_popup_if_present(context)
+                        && !self.apply_cuas_inline_update(context, &fresh_rendered)
                     {
                         let mut st = self.state.borrow_mut();
                         st.engine.reset();

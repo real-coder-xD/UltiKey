@@ -3,7 +3,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
@@ -15,9 +14,9 @@ use windows::Win32::UI::TextServices::{
     TF_SELECTIONSTYLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, FindWindowExW, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetParent,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsChild, IsWindow, IsWindowVisible, SendMessageW,
+    EnumChildWindows, FindWindowExW, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetParent,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow,
+    IsWindowVisible, SendMessageW,
 };
 use windows_core::{BOOL, Interface, PCWSTR, Result, implement};
 
@@ -44,20 +43,20 @@ pub(crate) fn hwnd_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&cls[..len])
 }
 
-/// Matches Windows' built-in floating default IME composition windows created by `msctf.dll`:
+/// Matches Windows' built-in floating default IME composition windows created by `msctf.dll` / `user32.dll`:
 /// - `"MSCTFIME Composition"`: the classic white box with dotted grip + sunken text + green arrow
 /// - `"DefaultCompositionWindow"`: fallback default IME composition window
-/// - `"CiceroUIWndFrame"` / `"MSCTFIME UI"`: TSF Transitory Extension / IME UI frames
+/// - `"CiceroUIWndFrame"` / `"MSCTFIME UI"` / `"IME"`: TSF Transitory Extension / IME UI frames
 pub(crate) fn is_floating_ime_window_class(cls: &str) -> bool {
     cls.eq_ignore_ascii_case("MSCTFIME Composition")
         || cls.eq_ignore_ascii_case("DefaultCompositionWindow")
         || cls.eq_ignore_ascii_case("CiceroUIWndFrame")
         || cls.eq_ignore_ascii_case("MSCTFIME UI")
+        || cls.eq_ignore_ascii_case("IME")
 }
 
 /// Strictly matches ONLY dedicated floating composition popups (`"MSCTFIME Composition"` and
 /// `"DefaultCompositionWindow"`), which are NEVER used by the Windows Language Bar.
-#[cfg(test)]
 pub(crate) fn is_dedicated_comp_popup_class(cls: &str) -> bool {
     cls.eq_ignore_ascii_case("MSCTFIME Composition")
         || cls.eq_ignore_ascii_case("DefaultCompositionWindow")
@@ -101,28 +100,62 @@ fn hwnd_or_ancestor_is_floating_ime(hwnd: HWND) -> bool {
     !root.0.is_null() && root != hwnd && is_floating_ime_window_class(&hwnd_class_name(root))
 }
 
-/// Checks if the current process has ANY visible `"MSCTFIME Composition"` or
-/// `"DefaultCompositionWindow"` floating box on screen (works across threads in the same process,
-/// takes <2us because `FindWindowExW` filters directly by exact class atom).
-pub(crate) fn has_visible_process_comp_popup() -> bool {
-    const CLASSES: [&[u16]; 2] = [
-        // "MSCTFIME Composition\0"
-        &[
-            b'M' as u16, b'S' as u16, b'C' as u16, b'T' as u16, b'F' as u16, b'I' as u16,
-            b'M' as u16, b'E' as u16, b' ' as u16, b'C' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'o' as u16, b's' as u16, b'i' as u16, b't' as u16, b'i' as u16,
-            b'o' as u16, b'n' as u16, 0,
-        ],
-        // "DefaultCompositionWindow\0"
-        &[
-            b'D' as u16, b'e' as u16, b'f' as u16, b'a' as u16, b'u' as u16, b'l' as u16,
-            b't' as u16, b'C' as u16, b'o' as u16, b'm' as u16, b'p' as u16, b'o' as u16,
-            b's' as u16, b'i' as u16, b't' as u16, b'i' as u16, b'o' as u16, b'n' as u16,
-            b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, 0,
-        ],
-    ];
-    let my_pid = unsafe { GetCurrentProcessId() };
-    for cls in CLASSES {
+fn is_visible_nonzero_window(hwnd: HWND) -> bool {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return false;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() && rc.right > rc.left && rc.bottom > rc.top
+}
+
+const CLS_MSCTFIME_COMP: &[u16] = &[
+    b'M' as u16, b'S' as u16, b'C' as u16, b'T' as u16, b'F' as u16, b'I' as u16, b'M' as u16,
+    b'E' as u16, b' ' as u16, b'C' as u16, b'o' as u16, b'm' as u16, b'p' as u16, b'o' as u16,
+    b's' as u16, b'i' as u16, b't' as u16, b'i' as u16, b'o' as u16, b'n' as u16, 0,
+];
+const CLS_DEFAULT_COMP: &[u16] = &[
+    b'D' as u16, b'e' as u16, b'f' as u16, b'a' as u16, b'u' as u16, b'l' as u16, b't' as u16,
+    b'C' as u16, b'o' as u16, b'm' as u16, b'p' as u16, b'o' as u16, b's' as u16, b'i' as u16,
+    b't' as u16, b'i' as u16, b'o' as u16, b'n' as u16, b'W' as u16, b'i' as u16, b'n' as u16,
+    b'd' as u16, b'o' as u16, b'w' as u16, 0,
+];
+const CLS_CICERO_FRAME: &[u16] = &[
+    b'C' as u16, b'i' as u16, b'c' as u16, b'e' as u16, b'r' as u16, b'o' as u16, b'U' as u16,
+    b'I' as u16, b'W' as u16, b'n' as u16, b'd' as u16, b'F' as u16, b'r' as u16, b'a' as u16,
+    b'm' as u16, b'e' as u16, 0,
+];
+const CLS_MSCTFIME_UI: &[u16] = &[
+    b'M' as u16, b'S' as u16, b'C' as u16, b'T' as u16, b'F' as u16, b'I' as u16, b'M' as u16,
+    b'E' as u16, b' ' as u16, b'U' as u16, b'I' as u16, 0,
+];
+const CLS_IME: &[u16] = &[b'I' as u16, b'M' as u16, b'E' as u16, 0];
+
+/// Checks whether ANY visible `"CiceroUIWndFrame"` titled `"DefaultCompositionWindow"`,
+/// `"MSCTFIME Composition"`, or `"DefaultCompositionWindow"` floating box is currently on screen
+/// (top-level or child of `MSCTFIME UI` / `CiceroUIWndFrame`, across any thread or helper process
+/// such as `ctfmon.exe`). Takes <5us via exact class-atom lookup.
+pub(crate) fn has_visible_dedicated_comp_popup() -> bool {
+    // 1. `CiceroUIWndFrame` titled `"DefaultCompositionWindow"` (exact Windows green-arrow popup)
+    let mut prev: Option<HWND> = None;
+    while let Ok(hwnd) = unsafe {
+        FindWindowExW(
+            None,
+            prev,
+            PCWSTR(CLS_CICERO_FRAME.as_ptr()),
+            PCWSTR(CLS_DEFAULT_COMP.as_ptr()),
+        )
+    } {
+        if hwnd.0.is_null() {
+            break;
+        }
+        prev = Some(hwnd);
+        if is_visible_nonzero_window(hwnd) {
+            return true;
+        }
+    }
+
+    // 2. Class `"MSCTFIME Composition"` or `"DefaultCompositionWindow"` (any title)
+    for cls in [CLS_MSCTFIME_COMP, CLS_DEFAULT_COMP] {
         let mut prev: Option<HWND> = None;
         while let Ok(hwnd) =
             unsafe { FindWindowExW(None, prev, PCWSTR(cls.as_ptr()), PCWSTR::null()) }
@@ -131,53 +164,76 @@ pub(crate) fn has_visible_process_comp_popup() -> bool {
                 break;
             }
             prev = Some(hwnd);
-            let mut pid = 0u32;
-            unsafe {
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if is_visible_nonzero_window(hwnd) {
+                return true;
             }
-            if pid == my_pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
-                let mut rc = RECT::default();
-                if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok()
-                    && rc.right > rc.left
-                    && rc.bottom > rc.top
-                {
-                    return true;
+        }
+    }
+    // Also inspect direct/nested children of `MSCTFIME UI` / `CiceroUIWndFrame` containers in case
+    // Windows hosted the composition box as a child window instead of top-level WS_POPUP.
+    unsafe extern "system" fn child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if is_visible_nonzero_window(hwnd) {
+            let cls = hwnd_class_name(hwnd);
+            if is_dedicated_comp_popup_class(&cls) {
+                unsafe {
+                    *(lparam.0 as *mut bool) = true;
                 }
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    for container in [CLS_MSCTFIME_UI, CLS_CICERO_FRAME] {
+        let mut prev: Option<HWND> = None;
+        while let Ok(hwnd) =
+            unsafe { FindWindowExW(None, prev, PCWSTR(container.as_ptr()), PCWSTR::null()) }
+        {
+            if hwnd.0.is_null() {
+                break;
+            }
+            prev = Some(hwnd);
+            let mut found = false;
+            unsafe {
+                let _ = EnumChildWindows(
+                    Some(hwnd),
+                    Some(child_proc),
+                    LPARAM(&mut found as *mut bool as isize),
+                );
+            }
+            if found {
+                return true;
             }
         }
     }
     false
 }
 
-/// Counts visible Windows TSF/CUAS floating IME windows (`MSCTFIME Composition`,
-/// `DefaultCompositionWindow`, `CiceroUIWndFrame`, `MSCTFIME UI`) currently on this GUI thread.
-/// Comparing before vs after `RequestEditSession` is immune to any pre-existing floating Language Bar.
-pub(crate) fn count_visible_floating_ime_popups_on_thread() -> usize {
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            let cls = hwnd_class_name(hwnd);
-            if is_floating_ime_window_class(&cls) {
-                let mut rc = RECT::default();
-                if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok()
-                    && rc.right > rc.left
-                    && rc.bottom > rc.top
-                {
-                    unsafe {
-                        *(lparam.0 as *mut usize) += 1;
-                    }
-                }
+/// Counts visible non-zero-size Windows IME/TSF floating windows across the desktop (`MSCTFIME
+/// Composition`, `DefaultCompositionWindow`, `CiceroUIWndFrame`, `MSCTFIME UI`, `IME`).
+/// Snapshotting BEFORE keystroke #1 of a word and comparing AFTER keystroke #1 and at the start
+/// of keystroke #2+ catches BOTH sync and async floating popups across any thread or `ctfmon.exe`
+/// while remaining 100% immune to any pre-existing floating Language Bar.
+pub(crate) fn count_visible_floating_ime_popups_global() -> usize {
+    let mut count = 0usize;
+    for cls in [
+        CLS_MSCTFIME_COMP,
+        CLS_DEFAULT_COMP,
+        CLS_CICERO_FRAME,
+        CLS_MSCTFIME_UI,
+        CLS_IME,
+    ] {
+        let mut prev: Option<HWND> = None;
+        while let Ok(hwnd) =
+            unsafe { FindWindowExW(None, prev, PCWSTR(cls.as_ptr()), PCWSTR::null()) }
+        {
+            if hwnd.0.is_null() {
+                break;
+            }
+            prev = Some(hwnd);
+            if is_visible_nonzero_window(hwnd) {
+                count += 1;
             }
         }
-        BOOL(1)
-    }
-    let mut count = 0usize;
-    let tid = unsafe { GetCurrentThreadId() };
-    unsafe {
-        let _ = EnumThreadWindows(
-            tid,
-            Some(enum_proc),
-            LPARAM(&mut count as *mut usize as isize),
-        );
     }
     count
 }
@@ -502,6 +558,10 @@ pub struct CompositionSlot {
     /// `MSCTFIME Composition` popup (e.g. `Qt5QWindowIcon`, `SunAwtFrame`), preventing even a
     /// 1-frame flash on new dialogs of the same app.
     pub floating_popup_classes: Vec<String>,
+    /// Global visible IME popup baseline recorded right before keystroke #1 opened an
+    /// `ITfComposition`, persisted across keystrokes of that word so async popups shown between
+    /// keystroke #1 and #2 (`CiceroUIWndFrame` / `MSCTFIME Composition`) are caught immediately.
+    pub popups_before_word_start: Option<usize>,
     /// Cached TSF `TfGuidAtom` for `GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT` (solid underline).
     pub display_attr_atom: Option<u32>,
 }
@@ -517,6 +577,7 @@ impl CompositionSlot {
             cuas_inline_hwnd: None,
             floating_popup_hwnds: Vec::new(),
             floating_popup_classes: Vec::new(),
+            popups_before_word_start: None,
             display_attr_atom: None,
         }
     }
@@ -528,6 +589,7 @@ impl CompositionSlot {
         self.cuas_inline_text.clear();
         self.cuas_inline_active = false;
         self.cuas_inline_hwnd = None;
+        self.popups_before_word_start = None;
     }
 
     pub fn is_known_floating_hwnd(&self, hwnd: HWND) -> bool {
@@ -954,6 +1016,7 @@ impl UltiKeyEditSession_Impl {
     ) -> Result<()> {
         let (comp_opt, prev_direct, recorded_hwnd) = {
             let mut slot = self.slot.borrow_mut();
+            slot.popups_before_word_start = None;
             (
                 slot.composition.take(),
                 std::mem::take(&mut slot.direct_text),
@@ -1007,6 +1070,7 @@ impl UltiKeyEditSession_Impl {
             let mut slot = self.slot.borrow_mut();
             slot.direct_text.clear();
             slot.direct_edit_hwnd = None;
+            slot.popups_before_word_start = None;
             slot.composition.take()
         };
         if let Some(comp) = comp_opt {
@@ -1038,6 +1102,7 @@ impl UltiKeyEditSession_Impl {
     fn do_cancel_composition(&self, ec: u32, stale: &Rc<RefCell<bool>>) -> Result<()> {
         let (comp_opt, prev_direct, recorded_hwnd) = {
             let mut slot = self.slot.borrow_mut();
+            slot.popups_before_word_start = None;
             (
                 slot.composition.take(),
                 std::mem::take(&mut slot.direct_text),
