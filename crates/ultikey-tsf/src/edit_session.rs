@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
@@ -15,8 +16,8 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetParent,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindow,
-    IsWindowVisible, SendMessageW,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsChild, IsWindow, IsWindowVisible, SendMessageW,
 };
 use windows_core::{BOOL, Interface, PCWSTR, Result, implement};
 
@@ -72,7 +73,7 @@ pub(crate) fn resolve_target_hwnd(context: &ITfContext) -> HWND {
     unsafe { context.GetActiveView().ok().and_then(|v| v.GetWnd().ok()) }.unwrap_or_default()
 }
 
-fn is_native_inline_protected_class(cls: &str) -> bool {
+pub(crate) fn is_native_inline_protected_class(cls: &str) -> bool {
     let lower = cls.to_ascii_lowercase();
     lower == "edit"
         || lower.starts_with("richedit")
@@ -81,6 +82,19 @@ fn is_native_inline_protected_class(cls: &str) -> bool {
         || lower == "_wwg"
         || lower == "windows.ui.core.corewindow"
         || lower == "applicationframewindow"
+}
+
+/// Returns true if `hwnd` is a known native inline-IME control (`Edit`, `RichEdit*`, Chromium,
+/// Firefox, Word, UWP) that must NEVER be hijacked into the CUAS `SendInput` fallback.
+pub(crate) fn is_protected_inline_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    if is_win32_edit_hwnd(hwnd) || is_richedit_hwnd(hwnd) {
+        return true;
+    }
+    let cls = hwnd_class_name(hwnd);
+    is_native_inline_protected_class(&cls)
 }
 
 fn hwnd_or_ancestor_is_floating_ime(hwnd: HWND) -> bool {
@@ -128,12 +142,19 @@ const CLS_MSCTFIME_UI: &[u16] = &[
     b'M' as u16, b'S' as u16, b'C' as u16, b'T' as u16, b'F' as u16, b'I' as u16, b'M' as u16,
     b'E' as u16, b' ' as u16, b'U' as u16, b'I' as u16, 0,
 ];
-const CLS_IME: &[u16] = &[b'I' as u16, b'M' as u16, b'E' as u16, 0];
 
-/// Checks whether ANY visible `"CiceroUIWndFrame"` titled `"DefaultCompositionWindow"`,
-/// `"MSCTFIME Composition"`, or `"DefaultCompositionWindow"` floating box is currently on screen
-/// (top-level or child of `MSCTFIME UI` / `CiceroUIWndFrame`, across any thread or helper process
-/// such as `ctfmon.exe`). Takes <5us via exact class-atom lookup.
+fn hwnd_belongs_to_current_process(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid == unsafe { GetCurrentProcessId() }
+}
+
+/// Checks whether Windows is currently displaying ANY dedicated floating default composition box
+/// belonging to the active session (`CiceroUIWndFrame` titled `"DefaultCompositionWindow"`,
+/// or `"MSCTFIME Composition"` / `"DefaultCompositionWindow"` owned by the current process).
+/// Never triggers on background `MSCTFIME UI` / `IME` helper windows or another app's stale UI.
 pub(crate) fn has_visible_dedicated_comp_popup() -> bool {
     // 1. `CiceroUIWndFrame` titled `"DefaultCompositionWindow"` (exact Windows green-arrow popup)
     let mut prev: Option<HWND> = None;
@@ -154,7 +175,7 @@ pub(crate) fn has_visible_dedicated_comp_popup() -> bool {
         }
     }
 
-    // 2. Class `"MSCTFIME Composition"` or `"DefaultCompositionWindow"` (any title)
+    // 2. Class `"MSCTFIME Composition"` or `"DefaultCompositionWindow"` in the current process
     for cls in [CLS_MSCTFIME_COMP, CLS_DEFAULT_COMP] {
         let mut prev: Option<HWND> = None;
         while let Ok(hwnd) =
@@ -164,13 +185,12 @@ pub(crate) fn has_visible_dedicated_comp_popup() -> bool {
                 break;
             }
             prev = Some(hwnd);
-            if is_visible_nonzero_window(hwnd) {
+            if hwnd_belongs_to_current_process(hwnd) && is_visible_nonzero_window(hwnd) {
                 return true;
             }
         }
     }
-    // Also inspect direct/nested children of `MSCTFIME UI` / `CiceroUIWndFrame` containers in case
-    // Windows hosted the composition box as a child window instead of top-level WS_POPUP.
+    // 3. Nested children inside our process's `MSCTFIME UI` / `CiceroUIWndFrame` containers
     unsafe extern "system" fn child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if is_visible_nonzero_window(hwnd) {
             let cls = hwnd_class_name(hwnd);
@@ -192,6 +212,9 @@ pub(crate) fn has_visible_dedicated_comp_popup() -> bool {
                 break;
             }
             prev = Some(hwnd);
+            if !hwnd_belongs_to_current_process(hwnd) {
+                continue;
+            }
             let mut found = false;
             unsafe {
                 let _ = EnumChildWindows(
@@ -208,20 +231,13 @@ pub(crate) fn has_visible_dedicated_comp_popup() -> bool {
     false
 }
 
-/// Counts visible non-zero-size Windows IME/TSF floating windows across the desktop (`MSCTFIME
-/// Composition`, `DefaultCompositionWindow`, `CiceroUIWndFrame`, `MSCTFIME UI`, `IME`).
-/// Snapshotting BEFORE keystroke #1 of a word and comparing AFTER keystroke #1 and at the start
-/// of keystroke #2+ catches BOTH sync and async floating popups across any thread or `ctfmon.exe`
-/// while remaining 100% immune to any pre-existing floating Language Bar.
+/// Counts visible non-zero-size floating composition frames (`MSCTFIME Composition`,
+/// `DefaultCompositionWindow`, `CiceroUIWndFrame`) in the current process.
+/// Deliberately excludes background helper classes (`MSCTFIME UI`, `IME`) and unrelated processes
+/// so inline Win32 `Edit` / File Explorer Rename / Notepad never false-trigger.
 pub(crate) fn count_visible_floating_ime_popups_global() -> usize {
     let mut count = 0usize;
-    for cls in [
-        CLS_MSCTFIME_COMP,
-        CLS_DEFAULT_COMP,
-        CLS_CICERO_FRAME,
-        CLS_MSCTFIME_UI,
-        CLS_IME,
-    ] {
+    for cls in [CLS_MSCTFIME_COMP, CLS_DEFAULT_COMP, CLS_CICERO_FRAME] {
         let mut prev: Option<HWND> = None;
         while let Ok(hwnd) =
             unsafe { FindWindowExW(None, prev, PCWSTR(cls.as_ptr()), PCWSTR::null()) }
@@ -230,7 +246,7 @@ pub(crate) fn count_visible_floating_ime_popups_global() -> usize {
                 break;
             }
             prev = Some(hwnd);
-            if is_visible_nonzero_window(hwnd) {
+            if hwnd_belongs_to_current_process(hwnd) && is_visible_nonzero_window(hwnd) {
                 count += 1;
             }
         }

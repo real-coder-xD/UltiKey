@@ -2468,4 +2468,30 @@ fn cuas_floating_transitory_extension_bypasses_start_composition_and_guards_synt
         }
         assert_eq!(String::from_utf16_lossy(&u16_buf), "tiếng ");
     }
+
+    // 9. Regression for `FFaFacFaceFacebFaceboFacebooFacebook` duplication in File Explorer Rename:
+    //    even if a floating IME popup is visible elsewhere on the desktop, Win32 `Edit` controls
+    //    (Explorer Rename / Notepad) MUST stay on native inline TSF and NEVER ping-pong into
+    //    `abort_floating_comp_popup_if_present` -> `apply_cuas_inline_update`.
+    {
+        let h = TsfHarness::new_cuas_win32_edit(ES_AUTOHSCROLL, "", true, "explorer.exe");
+        TEST_CUAS_INPUT_CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        TEST_FORCE_FLOATING_COMP_POPUP.with(|c| *c.borrow_mut() = true);
+
+        h.type_ascii("facebook ");
+
+        TEST_FORCE_FLOATING_COMP_POPUP.with(|c| *c.borrow_mut() = false);
+        let leaked = TEST_CUAS_INPUT_CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default());
+
+        assert!(
+            leaked.is_empty(),
+            "Win32 Edit (Explorer Rename) must NEVER fall into CUAS SendInput fallback; leaked {} events",
+            leaked.len()
+        );
+        assert_eq!(
+            h.text(),
+            "facebook ",
+            "Win32 Edit must never duplicate cumulative text (`ffafacface...`)"
+        );
+    }
 }

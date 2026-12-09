@@ -6,11 +6,11 @@ use crate::display_attr::{
 use crate::edit_session::{
     CompositionSlot, EditOp, UltiKeyEditSession, clear_focused_win32_edit_selection,
     count_visible_floating_ime_popups_global, has_visible_dedicated_comp_popup, hwnd_class_name,
-    is_transitory_floating_context, is_win32_edit_hwnd, resolve_target_hwnd,
+    is_protected_inline_hwnd, is_transitory_floating_context, resolve_target_hwnd,
     win32_edit_has_selection,
 };
 #[cfg(test)]
-use crate::edit_session::clear_win32_edit_selection_for_hwnd;
+use crate::edit_session::{clear_win32_edit_selection_for_hwnd, is_win32_edit_hwnd};
 use crate::guid::{GUID_PRESERVEDKEY_ALT_Z, GUID_ULTIKEY_DISPLAY_ATTRIBUTE_INPUT};
 use std::cell::RefCell;
 use std::fs;
@@ -1049,11 +1049,13 @@ impl UltiKeyTextService_Impl {
     }
 
     /// Returns true when `context` would spawn Windows' floating white green-arrow
-    /// (`CiceroUIWndFrame` / `MSCTFIME UI` / `TF_TRANSITORYEXTENSION_FLOATING`) box on
+    /// (`CiceroUIWndFrame` / `MSCTFIME Composition` / `TF_TRANSITORYEXTENSION_FLOATING`) box on
     /// `StartComposition`, so UltiKey should emit inline via `SendInput` instead.
+    /// Strictly false for protected native inline controls (Win32 `Edit`, `RichEdit*`, Chromium,
+    /// Firefox, Word, UWP) — must stay in lockstep with `abort_floating_comp_popup_if_present`.
     fn should_use_cuas_inline(&self, context: &ITfContext) -> bool {
         let focus = resolve_target_hwnd(context);
-        if is_win32_edit_hwnd(focus) {
+        if is_protected_inline_hwnd(focus) {
             return false;
         }
         let st = self.state.borrow();
@@ -1175,8 +1177,11 @@ impl UltiKeyTextService_Impl {
     }
 
     /// Cancels an active TSF composition if Windows spawned a visible floating IME popup
-    /// (`MSCTFIME Composition` / `DefaultCompositionWindow` / new `CiceroUIWndFrame` / `IME`) and
+    /// (`MSCTFIME Composition` / `DefaultCompositionWindow` / new `CiceroUIWndFrame`) and
     /// caches the focused HWND + window class so future keystrokes bypass `StartComposition`.
+    /// Must NEVER trigger on protected native inline controls (`Edit`, `RichEdit*`, Chromium,
+    /// Word, Firefox, UWP) — otherwise `should_use_cuas_inline == false` would ping-pong with
+    /// this abort on every keystroke and duplicate the cumulative buffer (`FFaFacFace...`).
     fn abort_floating_comp_popup_if_present(&self, context: &ITfContext) -> bool {
         let (has_open_comp, popups_before) = {
             let st = self.state.borrow();
@@ -1187,6 +1192,9 @@ impl UltiKeyTextService_Impl {
             return false;
         }
         let focus = resolve_target_hwnd(context);
+        if is_protected_inline_hwnd(focus) {
+            return false;
+        }
         let popups_now = popups_before.map(|_| desktop_floating_ime_popup_count());
         let detected = process_has_visible_comp_popup()
             || is_transitory_floating_context(context)
