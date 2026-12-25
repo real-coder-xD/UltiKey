@@ -5,6 +5,7 @@ mod autostart;
 mod clipboard;
 mod file_dialog;
 mod icons;
+mod snip;
 mod tabs;
 mod tray;
 mod tray_flyout;

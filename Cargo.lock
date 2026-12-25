@@ -2039,6 +2039,7 @@ name = "ultikey-gui"
 version = "0.2.0"
 dependencies = [
  "eframe",
+ "png",
  "serde_json",
  "ultikey-core",
  "windows",

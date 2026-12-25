@@ -10,6 +10,7 @@ use tsf_session::*;
 
 use crate::clipboard;
 use crate::icons::{load_embedded_tray_icon, render_ve_tray_icon};
+use crate::snip::{self, SnipOutcome};
 use crate::tray_flyout::{self, FlyoutEvent, FlyoutNavTarget};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -123,12 +124,33 @@ const HK_CLIP_AUTO_UNICODE: i32 = 1;
 const HK_CLIP_STRIP_ACCENTS: i32 = 2;
 const HK_CLIP_INVERT_CASE: i32 = 3;
 const HK_TOGGLE_METHOD: i32 = 4;
+const HK_SNIP_SCREEN: i32 = 5;
 
-const GLOBAL_HOTKEY_SPECS: &[(i32, u32, &str)] = &[
-    (HK_CLIP_AUTO_UNICODE, VK_F6.0 as u32, "Ctrl+Shift+F6"),
-    (HK_CLIP_STRIP_ACCENTS, VK_F7.0 as u32, "Ctrl+Shift+F7"),
-    (HK_CLIP_INVERT_CASE, VK_F8.0 as u32, "Ctrl+Shift+F8"),
-    (HK_TOGGLE_METHOD, VK_F9.0 as u32, "Ctrl+Shift+F9"),
+const GLOBAL_HOTKEY_SPECS: &[(i32, HOT_KEY_MODIFIERS, u32, &str)] = &[
+    (
+        HK_CLIP_AUTO_UNICODE,
+        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
+        VK_F6.0 as u32,
+        "Ctrl+Shift+F6",
+    ),
+    (
+        HK_CLIP_STRIP_ACCENTS,
+        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
+        VK_F7.0 as u32,
+        "Ctrl+Shift+F7",
+    ),
+    (
+        HK_CLIP_INVERT_CASE,
+        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
+        VK_F8.0 as u32,
+        "Ctrl+Shift+F8",
+    ),
+    (
+        HK_TOGGLE_METHOD,
+        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
+        VK_F9.0 as u32,
+        "Ctrl+Shift+F9",
+    ),
 ];
 
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -564,11 +586,13 @@ fn show_tray_toast(st: &ThreadLocalTray, title: &str, body: &str, is_warn: bool)
 }
 
 fn unregister_global_hotkeys(hwnd: HWND) {
-    for &(id, _, _) in GLOBAL_HOTKEY_SPECS {
+    for &(id, _, _, _) in GLOBAL_HOTKEY_SPECS {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), id);
         }
     }
+    SNIP_HOTKEY_ENABLED.store(false, Ordering::SeqCst);
+    SNIP_HOTKEY_SWALLOW_UP.store(false, Ordering::SeqCst);
     HOTKEYS_REGISTERED_STATE.store(false, Ordering::SeqCst);
 }
 
@@ -589,6 +613,8 @@ const VK_ALT_MENU_DEFUSE: u16 = 0xE8;
 /// 0 = disabled, 1 = Alt+Z, 2 = Ctrl+Alt+Z, 3 = Ctrl+Shift+Z.
 static APP_HOTKEY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 static APP_HOTKEY_SWALLOW_UP: AtomicBool = AtomicBool::new(false);
+static SNIP_HOTKEY_ENABLED: AtomicBool = AtomicBool::new(true);
+static SNIP_HOTKEY_SWALLOW_UP: AtomicBool = AtomicBool::new(false);
 static APP_HOTKEY_LL_HOOK: AtomicIsize = AtomicIsize::new(0);
 static TRAY_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 
@@ -648,6 +674,36 @@ unsafe extern "system" fn app_hotkey_ll_proc(code: i32, wparam: WPARAM, lparam: 
     };
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if kb.dwExtraInfo != ULTIKEY_INJECT_TAG && kb.vkCode == u32::from(b'S') {
+            let msg = wparam.0 as u32;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if is_up && SNIP_HOTKEY_SWALLOW_UP.swap(false, Ordering::SeqCst) {
+                return LRESULT(1);
+            }
+            if is_down && SNIP_HOTKEY_ENABLED.load(Ordering::SeqCst) {
+                let matches = key_down_async(VK_CONTROL)
+                    && key_down_async(VK_MENU)
+                    && !key_down_async(VK_SHIFT)
+                    && !(key_down_async(VK_LWIN) || key_down_async(VK_RWIN));
+                let tray_raw = TRAY_HWND_RAW.load(Ordering::SeqCst);
+                let (swallow, trigger) =
+                    step_app_hotkey_keydown(matches, &SNIP_HOTKEY_SWALLOW_UP, tray_raw != 0);
+                if trigger {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(tray_raw as *mut _)),
+                            WM_HOTKEY,
+                            WPARAM(HK_SNIP_SCREEN as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                if swallow {
+                    return LRESULT(1);
+                }
+            }
+        }
         if kb.dwExtraInfo != ULTIKEY_INJECT_TAG && kb.vkCode == u32::from(b'Z') {
             let msg = wparam.0 as u32;
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -760,9 +816,9 @@ fn sync_global_hotkeys(st: &ThreadLocalTray) {
     if !want {
         return;
     }
-    let mods: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
+    SNIP_HOTKEY_ENABLED.store(true, Ordering::SeqCst);
     let mut registered = 0usize;
-    for &(id, vk, label) in GLOBAL_HOTKEY_SPECS {
+    for &(id, mods, vk, label) in GLOBAL_HOTKEY_SPECS {
         if unsafe { RegisterHotKey(Some(st.hwnd), id, mods, vk) }.is_ok() {
             registered += 1;
         } else {
@@ -880,6 +936,42 @@ fn transform_hotkey_clipboard(id: i32, src: &str) -> Option<(String, String, boo
 }
 
 fn handle_global_hotkey(st: &ThreadLocalTray, id: i32) {
+    if id == HK_SNIP_SCREEN {
+        tray_flyout::hide_flyout();
+        let st_clone = st.clone();
+        let _ = snip::spawn_snip_overlay(move |outcome| match outcome {
+            SnipOutcome::Copied { width, height } => {
+                show_tray_toast(
+                    &st_clone,
+                    "UltiKey Snip",
+                    &format!("Đã chụp {width}×{height} vào Clipboard — bấm Ctrl+V để dán"),
+                    false,
+                );
+            }
+            SnipOutcome::SavedAndCopied {
+                width,
+                height,
+                path,
+            } => {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("PNG");
+                show_tray_toast(
+                    &st_clone,
+                    "UltiKey Snip",
+                    &format!("Đã lưu {name} ({width}×{height}) và copy vào Clipboard"),
+                    false,
+                );
+            }
+            SnipOutcome::Failed(msg) => {
+                show_tray_toast(&st_clone, "UltiKey Snip", &msg, true);
+            }
+            SnipOutcome::Cancelled => {}
+        });
+        return;
+    }
+
     if id == HK_TOGGLE_METHOD {
         let save_result: Result<InputMethod, String> = {
             let Ok(mut guard) = st.shared_cfg.lock() else {

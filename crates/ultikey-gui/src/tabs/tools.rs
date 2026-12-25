@@ -48,12 +48,12 @@ impl UltiKeyApp {
                 setting_row(
                     ui,
                     p,
-                    "Bật phím tắt toàn cục (Ctrl+Shift+F6..F9)",
-                    "Chuyển mã Clipboard hoặc đổi Telex/VNI ngay từ Word, Zalo, Chrome mà không cần mở UltiKey",
+                    "Bật phím tắt toàn cục (Ctrl+Shift+F6..F9 & Ctrl+Alt+S)",
+                    "Chụp ảnh màn hình kiểu Win+Shift+S, chuyển mã Clipboard hoặc đổi Telex/VNI từ mọi ứng dụng",
                     |ui| {
                         if toggle_switch(ui, &mut self.cfg.global_hotkeys, p).changed() {
                             self.save_config(if self.cfg.global_hotkeys {
-                                "Đã bật phím tắt toàn cục (Ctrl+Shift+F6..F9)"
+                                "Đã bật phím tắt toàn cục (Ctrl+Shift+F6..F9 & Ctrl+Alt+S)"
                             } else {
                                 "Đã tắt phím tắt toàn cục"
                             });
@@ -68,6 +68,10 @@ impl UltiKeyApp {
                     .show(ui, |ui| {
                         for &(shortcut, desc) in &[
                             (
+                                "Ctrl + Alt + S",
+                                "Chụp màn hình nhanh (vùng chọn / cửa sổ / toàn màn -> Clipboard; giữ Shift hoặc bật Lưu PNG để xuất file)",
+                            ),
+                            (
                                 "Ctrl + Shift + F6",
                                 "Tự động sửa font lỗi Clipboard (Unicode tổ hợp NFD / TCVN3 / VNI -> Unicode NFC)",
                             ),
@@ -80,6 +84,21 @@ impl UltiKeyApp {
                             ui.end_row();
                         }
                     });
+                ui.add_space(8.0);
+                if icon_action_button(
+                    ui,
+                    p,
+                    Some(ActionIcon::External),
+                    "Chụp màn hình ngay (Ctrl + Alt + S)",
+                    ButtonTone::Primary,
+                )
+                .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    let _ = snip::spawn_snip_overlay(move |_outcome| {
+                        ctx.request_repaint();
+                    });
+                }
             },
         );
 

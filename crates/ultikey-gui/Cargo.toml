@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+png = "0.18"
 serde_json = { workspace = true }
 ultikey-core = { path = "../ultikey-core" }
 windows-core = { workspace = true }
