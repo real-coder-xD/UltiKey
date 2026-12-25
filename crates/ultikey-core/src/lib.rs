@@ -183,10 +183,19 @@ pub struct TypingEngine {
     code_passthrough: bool,
     /// True right after `.` attached to a word with no space (triggers passthrough on lowercase letter).
     after_dot_no_space: bool,
+    /// True right after `digit + '.'` (e.g. `01.tài liệu`, `1.2.kế hoạch`): allows Vietnamese typing
+    /// while still protecting Vietnamese-colliding extensions (`1.rar`, `01.gif`, `2.exe`, `1.tar`).
+    after_digit_dot: bool,
+    /// True while the current word immediately followed `digit + '.'`.
+    word_after_digit_dot: bool,
     /// True right after `:` attached to a word with no space (triggers passthrough on `:`, `/`, `\`, or lowercase).
     after_colon_no_space: bool,
     /// True right after an ASCII digit in Telex mode (triggers passthrough on adjacent letter like `0xDEAD`).
     after_digit_no_space: bool,
+    /// True when typing inside a Windows folder/file rename box (`SHELLDLL_DefView` / Desktop / Nav Pane):
+    /// treats `_` as a normal word separator (`_Tài liệu`, `01_Báo_cáo`, `Thư_mục_mới`) and allows
+    /// digit+Uppercase folder prefixes (`2026Báo`, `01Dự`) while preserving English auto-restore.
+    filename_mode: bool,
 }
 
 impl TypingEngine {
@@ -203,9 +212,20 @@ impl TypingEngine {
             has_mark: false,
             code_passthrough: false,
             after_dot_no_space: false,
+            after_digit_dot: false,
+            word_after_digit_dot: false,
             after_colon_no_space: false,
             after_digit_no_space: false,
+            filename_mode: false,
         }
+    }
+
+    pub fn set_filename_mode(&mut self, enabled: bool) {
+        self.filename_mode = enabled;
+    }
+
+    pub fn is_filename_mode(&self) -> bool {
+        self.filename_mode
     }
 
     /// Clear current syllable buffer (preserves cross-delimiter token context like `foo_bar`).
@@ -218,6 +238,7 @@ impl TypingEngine {
         self.undo_trigger = None;
         self.standalone_w_idx = None;
         self.has_mark = false;
+        self.word_after_digit_dot = false;
     }
 
     /// Clear both current syllable buffer AND cross-delimiter code/URL/path token context
@@ -226,6 +247,7 @@ impl TypingEngine {
         self.reset();
         self.code_passthrough = false;
         self.after_dot_no_space = false;
+        self.after_digit_dot = false;
         self.after_colon_no_space = false;
         self.after_digit_no_space = false;
     }
@@ -562,11 +584,17 @@ impl TypingEngine {
                     && self.raw.len() == 2
                     && self.raw[0].eq_ignore_ascii_case(&'g')
                     && self.raw[1].eq_ignore_ascii_case(&'g');
+                let hit_digit_dot_ext = self.word_after_digit_dot
+                    && self.config.auto_restore_english
+                    && matches!(
+                        raw_str.to_ascii_lowercase().as_str(),
+                        "rar" | "tar" | "gif" | "exe" | "bar" | "jar" | "war" | "raw" | "iso"
+                    );
                 let hit_english_dict =
                     self.config.english_dict_override && is_english_override(&raw_str);
                 let invalid_vi =
                     self.config.auto_restore_english && !self.validate_syllable(true);
-                if bare_quick_gg || hit_english_dict || invalid_vi {
+                if bare_quick_gg || hit_digit_dot_ext || hit_english_dict || invalid_vi {
                     self.restored_raw = true;
                 }
             }
@@ -690,13 +718,55 @@ impl TypingEngine {
         let had_vi_mark = self.has_mark && !self.restored_raw && !self.code_passthrough;
 
         match boundary {
-            '_' | '\\' | '@' => {
+            '_' => {
+                if self.filename_mode {
+                    // Folder/file naming: `_` is a normal word separator (`_Tài liệu`,
+                    // `01_Báo_cáo`, `Thư_mục_mới`) while English words still auto-restore.
+                    let result = self.commit();
+                    self.code_passthrough = false;
+                    self.after_dot_no_space = false;
+                    self.after_digit_dot = false;
+                    self.after_colon_no_space = false;
+                    self.after_digit_no_space = false;
+                    result
+                } else {
+                    if !was_empty && self.config.auto_restore_english {
+                        self.restored_raw = true;
+                    }
+                    let result = self.commit();
+                    self.code_passthrough = true;
+                    self.after_dot_no_space = false;
+                    self.after_digit_dot = false;
+                    self.after_colon_no_space = false;
+                    self.after_digit_no_space = false;
+                    result
+                }
+            }
+            '\\' => {
                 if !was_empty && self.config.auto_restore_english {
                     self.restored_raw = true;
                 }
                 let result = self.commit();
                 self.code_passthrough = true;
                 self.after_dot_no_space = false;
+                self.after_digit_dot = false;
+                self.after_colon_no_space = false;
+                self.after_digit_no_space = false;
+                result
+            }
+            '@' => {
+                // Leading `@` (folder pin prefix `@Tài liệu`, `@Dự án`, or mention `@hùng`) is
+                // never an email address; only `local@domain` enables email passthrough.
+                let is_leading = was_empty && !self.code_passthrough && !self.after_digit_no_space;
+                if !is_leading && !was_empty && self.config.auto_restore_english {
+                    self.restored_raw = true;
+                }
+                let result = self.commit();
+                if !is_leading {
+                    self.code_passthrough = true;
+                }
+                self.after_dot_no_space = false;
+                self.after_digit_dot = false;
                 self.after_colon_no_space = false;
                 self.after_digit_no_space = false;
                 result
@@ -711,17 +781,24 @@ impl TypingEngine {
                     self.code_passthrough = true;
                 }
                 self.after_dot_no_space = false;
+                self.after_digit_dot = false;
                 self.after_colon_no_space = false;
                 self.after_digit_no_space = false;
                 result
             }
             '.' => {
+                let preceded_by_digit = self.after_digit_no_space && !self.code_passthrough;
                 let result = self.commit();
-                // Always arm dot-extension passthrough on `.` (covers both `file.ext` and leading
-                // dotfiles / Explorer search wildcards like `.gitignore`, `.env`, `*.exe`, `*.tar`,
-                // `*.rar`, `*.iso`, `*.css`; prose `. Hôm nay` clears on space and `.Tôi` stays
-                // Vietnamese because passthrough only activates on an immediate lowercase letter).
-                self.after_dot_no_space = true;
+                if preceded_by_digit {
+                    // Numbered prefix (`01.tài liệu`, `1.2.kế hoạch`): allow Vietnamese while still
+                    // protecting colliding file extensions (`1.rar`, `01.gif`, `2.exe`) on commit.
+                    self.after_digit_dot = true;
+                    self.after_dot_no_space = false;
+                } else {
+                    // Dot-extension / dotfile / wildcard passthrough (`file.gif`, `.gitignore`, `*.rar`).
+                    self.after_dot_no_space = true;
+                    self.after_digit_dot = false;
+                }
                 self.after_colon_no_space = false;
                 self.after_digit_no_space = false;
                 result
@@ -736,6 +813,7 @@ impl TypingEngine {
                     self.after_colon_no_space = !was_empty || self.code_passthrough;
                 }
                 self.after_dot_no_space = false;
+                self.after_digit_dot = false;
                 self.after_digit_no_space = false;
                 result
             }
@@ -745,6 +823,7 @@ impl TypingEngine {
                 let result = self.commit();
                 self.after_digit_no_space = true;
                 self.after_dot_no_space = false;
+                self.after_digit_dot = false;
                 self.after_colon_no_space = false;
                 result
             }
@@ -752,6 +831,7 @@ impl TypingEngine {
                 let result = self.commit();
                 self.code_passthrough = false;
                 self.after_dot_no_space = false;
+                self.after_digit_dot = false;
                 self.after_colon_no_space = false;
                 self.after_digit_no_space = false;
                 result
@@ -762,6 +842,12 @@ impl TypingEngine {
     /// Feed a single printable ASCII character into the engine.
     pub fn push_char(&mut self, ch: char) -> KeyOutcome {
         if self.raw.is_empty() && self.config.auto_restore_english {
+            if self.after_digit_dot {
+                self.after_digit_dot = false;
+                if ch.is_ascii_lowercase() {
+                    self.word_after_digit_dot = true;
+                }
+            }
             if self.after_dot_no_space {
                 self.after_dot_no_space = false;
                 if ch.is_ascii_lowercase() {
@@ -776,7 +862,11 @@ impl TypingEngine {
             }
             if self.after_digit_no_space {
                 self.after_digit_no_space = false;
-                if ch.is_ascii_alphabetic() {
+                // In folder/file rename mode, allow digit+Uppercase (`2026Báo`, `01Dự`) while
+                // keeping digit+lowercase technical tokens (`0xDEAD`, `100ms`, `4k`, `v2test`) raw.
+                if (self.filename_mode && ch.is_ascii_lowercase())
+                    || (!self.filename_mode && ch.is_ascii_alphabetic())
+                {
                     self.code_passthrough = true;
                 }
             }
@@ -1896,5 +1986,50 @@ mod tests {
             "Dự Án - Nháp"
         );
         assert_eq!(type_sentence(&mut eng, "Zalo Alo"), "Zalo Alo");
+
+        // 5. Universal numbered dot prefixes & leading `@` (works everywhere without breaking extensions/emails)
+        assert_eq!(type_sentence(&mut eng, "01.taif lieeuj"), "01.tài liệu");
+        assert_eq!(type_sentence(&mut eng, "1.baos caos"), "1.báo cáo");
+        assert_eq!(type_sentence(&mut eng, "1.2.kees hoachj"), "1.2.kế hoạch");
+        assert_eq!(
+            type_sentence(&mut eng, "2026.12.toongr keets"),
+            "2026.12.tổng kết"
+        );
+        assert_eq!(type_sentence(&mut eng, "@Taif lieeuj"), "@Tài liệu");
+        assert_eq!(type_sentence(&mut eng, "@nhaps"), "@nháp");
+        // Colliding extensions after digits & emails still stay exact ASCII
+        for raw in ["1.rar", "01.gif", "2.exe", "1.tar", "admin@bar.com"] {
+            assert_eq!(type_sentence(&mut eng, raw), raw, "corrupted {raw}");
+        }
+
+        // 6. Shell folder/file rename mode (`filename_mode = true`): underscore prefixes/separators
+        //    and digit+Uppercase prefixes work natively while English folder names still auto-restore
+        eng.set_filename_mode(true);
+        for (inp, exp) in [
+            ("_Taif lieeuj", "_Tài liệu"),
+            ("__Duwj ans", "__Dự án"),
+            ("01_Baos caos", "01_Báo cáo"),
+            ("01_taif_lieeuj", "01_tài_liệu"),
+            ("Thuw_mujc_mowis", "Thư_mục_mới"),
+            ("Baos_caos_2026", "Báo_cáo_2026"),
+            ("2026Baos", "2026Báo"),
+            ("01Duwj", "01Dự"),
+            ("01.baos caos", "01.báo cáo"),
+            ("my_project", "my_project"),
+            ("test_folder", "test_folder"),
+            ("new_folder", "new_folder"),
+            ("report_2026.xlsx", "report_2026.xlsx"),
+            ("anh_01.png", "anh_01.png"),
+            ("0xDEAD", "0xDEAD"),
+            ("100ms", "100ms"),
+            ("4k", "4k"),
+        ] {
+            assert_eq!(
+                type_sentence(&mut eng, inp),
+                exp,
+                "filename_mode failed on {inp}"
+            );
+        }
+        eng.set_filename_mode(false);
     }
 }

@@ -6,8 +6,9 @@ use crate::display_attr::{
 use crate::edit_session::{
     CompositionSlot, EditOp, UltiKeyEditSession, clear_focused_win32_edit_selection,
     count_visible_floating_ime_popups_global, has_visible_dedicated_comp_popup, hwnd_class_name,
-    is_protected_inline_hwnd, is_transitory_floating_context, resolve_target_hwnd,
-    win32_edit_has_selection,
+    is_protected_inline_hwnd, is_shell_rename_edit_hwnd, is_transitory_floating_context,
+    is_windows_illegal_filename_char, resolve_target_hwnd, sanitize_macro_for_filename,
+    win32_edit_get_sel, win32_edit_has_selection,
 };
 #[cfg(test)]
 use crate::edit_session::{clear_win32_edit_selection_for_hwnd, is_win32_edit_hwnd};
@@ -22,9 +23,7 @@ use ultikey_core::app_memory::{default_app_states_path, get_app_state, set_app_s
 use ultikey_core::config::{AppConfig, AppToggleHotkey, MacroContext};
 use ultikey_core::logger::{LogLevel, extract_panic_message, log_line};
 use ultikey_core::{InputMethod, TypingEngine};
-use windows::Win32::Foundation::{E_INVALIDARG, HGLOBAL, LPARAM, WPARAM};
-#[cfg(test)]
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{E_INVALIDARG, HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -49,7 +48,7 @@ use windows::Win32::UI::TextServices::{
     TS_SD_READONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetMessageExtraInfo, PostMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
+    FindWindowW, GetMessageExtraInfo, IsWindow, PostMessageW, WM_APP, WM_KEYDOWN, WM_KEYUP,
 };
 #[cfg(test)]
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -373,6 +372,17 @@ thread_local! {
     static TEST_CUAS_INPUT_CAPTURE: RefCell<Option<Vec<INPUT>>> = const { RefCell::new(None) };
     static TEST_FORCE_FLOATING_COMP_POPUP: RefCell<bool> = const { RefCell::new(false) };
     static TEST_EXTRA_FLOATING_POPUP_COUNT: RefCell<usize> = const { RefCell::new(0) };
+    static TEST_FORCE_SHELL_RENAME: RefCell<bool> = const { RefCell::new(false) };
+    static TEST_SHIFT_OVERRIDE: RefCell<Option<bool>> = const { RefCell::new(None) };
+}
+
+fn is_shell_rename_target_hwnd(hwnd: HWND) -> bool {
+    #[cfg(test)]
+    if TEST_FORCE_SHELL_RENAME.with(|c| *c.borrow()) && crate::edit_session::is_win32_edit_hwnd(hwnd)
+    {
+        return true;
+    }
+    is_shell_rename_edit_hwnd(hwnd)
 }
 
 fn process_has_visible_comp_popup() -> bool {
@@ -537,6 +547,8 @@ pub(crate) fn vk_to_us_qwerty_with_state(vk: u16, shift: bool, caps: bool) -> Op
 fn vk_to_us_qwerty(vk: u16) -> Option<char> {
     let (shift, caps) = unsafe {
         let s = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+        #[cfg(test)]
+        let s = TEST_SHIFT_OVERRIDE.with(|cell| cell.borrow().unwrap_or(s));
         let c = (GetKeyState(VK_CAPITAL.0 as i32) as u16 & 0x0001) != 0;
         (s, c)
     };
@@ -774,6 +786,7 @@ impl UltiKeyTextService {
         }
         if st.engine.is_empty()
             && st.app_cfg.has_macro_prefix(ch)
+            && !(st.engine.is_filename_mode() && is_windows_illegal_filename_char(ch))
             && (ch == ';' || !st.engine.is_in_code_context())
         {
             return true;
@@ -889,8 +902,51 @@ impl UltiKeyTextService_Impl {
         false
     }
 
+    /// Synchronize Shell folder/file rename mode (`filename_mode`) and proactively clear stale
+    /// direct Win32 `Edit` composition state whenever the user relocated the caret or dragged a
+    /// selection with the mouse (or switched to another `Edit` control via `Tab`).
+    fn sync_shell_rename_and_caret_state(&self, context: Option<&ITfContext>) -> bool {
+        let target_hwnd = context
+            .map(resolve_target_hwnd)
+            .unwrap_or_else(|| unsafe { GetFocus() });
+        let in_shell_rename = is_shell_rename_target_hwnd(target_hwnd);
+
+        let mut st = self.state.borrow_mut();
+        st.engine.set_filename_mode(in_shell_rename);
+
+        let caret_stale = {
+            let slot = st.slot.borrow();
+            if slot.composition.is_none()
+                && !slot.direct_text.is_empty()
+                && let Some(raw) = slot.direct_edit_hwnd
+            {
+                let hwnd = HWND(raw as *mut std::ffi::c_void);
+                let focus = unsafe { GetFocus() };
+                if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                    || (!focus.0.is_null() && focus != hwnd)
+                {
+                    true
+                } else if let Some(want_caret) = slot.direct_edit_caret {
+                    let (s, e) = win32_edit_get_sel(hwnd);
+                    s != e || s != want_caret
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if caret_stale {
+            st.engine.reset_all();
+            st.macro_buf.clear();
+            st.slot.borrow_mut().clear();
+        }
+        in_shell_rename
+    }
+
     fn should_eat_key(&self, context: Option<&ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> bool {
         self.reload_config_if_changed();
+        let in_shell_rename = self.sync_shell_rename_and_caret_state(context);
 
         let vk = wparam.0 as u16;
         // Direct fallback for hosts (Chromium/Electron/custom Win32) that route modifier chords
@@ -919,6 +975,16 @@ impl UltiKeyTextService_Impl {
             (st.engine.config.enabled, comp, esc_ok)
         };
 
+        // Inside Windows Explorer / File Dialog Rename boxes, never force-inject illegal filename
+        // chars (`\ / : * ? " < > |`) via EM_REPLACESEL or CommitAndEnd — let Explorer display its
+        // native balloon tip while keeping KBDVNTC `Shift+8` (`*`) shielded from emitting `Ơ`.
+        if in_shell_rename
+            && let Some(ch) = vk_to_us_qwerty(vk)
+            && is_windows_illegal_filename_char(ch)
+        {
+            return is_kbdvntc_remapped_vk(vk);
+        }
+
         // Always shield `0..9`, `-`, `=`, `[`, `]` (and shifted symbols) from legacy KBDVNTC `ăâêô` remapping
         if is_kbdvntc_remapped_vk(vk) {
             return true;
@@ -932,10 +998,14 @@ impl UltiKeyTextService_Impl {
             return true;
         }
 
-        // Eat Backspace, Space, Enter, and Tab while composing so CommitAndEnd runs inside
-        // OnKeyDown (never OnTestKeyDown) before CUAS/Explorer Edit controls receive Enter/Tab
-        // and discard the uncommitted underlined word.
-        if vk == VK_BACK.0 || vk == VK_SPACE.0 || vk == VK_RETURN.0 || vk == VK_TAB.0 {
+        // Eat Backspace, Space, Enter, Tab, and Numpad 0..9 while composing so CommitAndEnd runs
+        // inside OnKeyDown (never racing CUAS) before Explorer/Win32 Edit processes the trigger.
+        if vk == VK_BACK.0
+            || vk == VK_SPACE.0
+            || vk == VK_RETURN.0
+            || vk == VK_TAB.0
+            || (0x60..=0x69).contains(&vk)
+        {
             return composing;
         }
 
@@ -959,13 +1029,22 @@ impl UltiKeyTextService_Impl {
         allow_macro: bool,
     ) -> (String, usize, bool) {
         let mut st = self.state.borrow_mut();
+        let filename_mode = st.engine.is_filename_mode();
+        let sanitize_macro = |(text, left_steps, has_cursor): (String, usize, bool)| {
+            if !filename_mode {
+                return (text, left_steps, has_cursor);
+            }
+            let clean = sanitize_macro_for_filename(&text);
+            let clamped = left_steps.min(clean.chars().count());
+            (clean, clamped, has_cursor)
+        };
         if !st.macro_buf.is_empty() {
             let raw = std::mem::take(&mut st.macro_buf);
             if allow_macro
                 && let Some(expanded) = expand_macro_lazy(&st.app_cfg, &raw)
             {
                 st.engine.reset_all();
-                return expanded;
+                return sanitize_macro(expanded);
             }
             if let Some(b) = boundary {
                 st.engine.commit_with_boundary(b);
@@ -986,7 +1065,7 @@ impl UltiKeyTextService_Impl {
         };
         if allow_macro {
             if let Some(expanded) = expand_macro_lazy(&st.app_cfg, &committed) {
-                return expanded;
+                return sanitize_macro(expanded);
             }
             // Match consonantal `đ`-prefixed UniKey macros (`đc -> được`, `đk -> đăng ký`) even
             // when `auto_restore_english` reverted the unfinished consonant cluster to raw (`ddc`).
@@ -994,7 +1073,7 @@ impl UltiKeyTextService_Impl {
                 && pre != &committed
                 && let Some(expanded) = expand_macro_lazy(&st.app_cfg, pre)
             {
-                return expanded;
+                return sanitize_macro(expanded);
             }
             // Also check raw ASCII keystrokes so UniKey macros containing Telex triggers
             // (e.g. `tw:trung ương`, `dd:đại diện`, `as:as soon as`) expand reliably.
@@ -1002,7 +1081,7 @@ impl UltiKeyTextService_Impl {
                 && raw_before_commit != committed
                 && let Some(expanded) = expand_macro_lazy(&st.app_cfg, &raw_before_commit)
             {
-                return expanded;
+                return sanitize_macro(expanded);
             }
         }
         (committed, 0, false)
@@ -1416,6 +1495,7 @@ impl UltiKeyTextService_Impl {
 
     fn handle_key_down(&self, context: &ITfContext, wparam: WPARAM, lparam: LPARAM) -> bool {
         self.reload_config_if_changed();
+        let in_shell_rename = self.sync_shell_rename_and_caret_state(Some(context));
 
         let vk = wparam.0 as u16;
         let toggle_hk = self.state.borrow().app_cfg.app_toggle_hotkey;
@@ -1430,6 +1510,24 @@ impl UltiKeyTextService_Impl {
         }
 
         if !self.is_context_writable(context) {
+            return false;
+        }
+
+        // Shield `Shift+8` (`*`) in Shell Rename boxes from KBDVNTC `Ơ` without force-inserting `*`:
+        // commit any active word cleanly and forward `VK_MULTIPLY` so Explorer shows its native tooltip.
+        if in_shell_rename
+            && let Some(ch) = vk_to_us_qwerty(vk)
+            && is_windows_illegal_filename_char(ch)
+        {
+            if self.is_composing() {
+                self.commit_if_composing(context, false);
+            } else {
+                self.state.borrow_mut().engine.reset_all();
+            }
+            if is_kbdvntc_remapped_vk(vk) {
+                forward_commit_trigger_key(VK_MULTIPLY, LPARAM(0));
+                return true;
+            }
             return false;
         }
 
@@ -1525,7 +1623,8 @@ impl UltiKeyTextService_Impl {
                         let _ = self.apply_cuas_inline_update(context, &next_text);
                         return true;
                     }
-                    let underline = self.state.borrow().app_cfg.composition_underline;
+                    let underline =
+                        self.state.borrow().app_cfg.composition_underline && !in_shell_rename;
                     let _ = self.capture_word_popup_baseline_if_needed(underline);
                     let stale = Rc::new(RefCell::new(false));
                     let _ = self.run_edit(
@@ -1596,6 +1695,15 @@ impl UltiKeyTextService_Impl {
             return true;
         }
 
+        // 2c. Numpad 0..9 while composing: commit atomically with the digit so CUAS never reorders
+        //     the digit before the composition (`Thư 1mục` -> `Thư mục1`) and digit context stays accurate.
+        if self.is_composing() && (0x60..=0x69).contains(&vk) {
+            let digit = (b'0' + (vk - 0x60) as u8) as char;
+            let (committed, _, _) = self.finalize_buffer_with_boundary(Some(digit), false);
+            self.commit_text_cleanly(context, format!("{committed}{digit}"), 0, Some(digit));
+            return true;
+        }
+
         // 3. Printable US-QWERTY key (word/macro char OR guarded number-row/bracket key)
         if let Some(ch) = vk_to_us_qwerty(vk) {
             let focused_edit_has_sel = win32_edit_has_selection(unsafe { GetFocus() });
@@ -1615,6 +1723,7 @@ impl UltiKeyTextService_Impl {
                     TF_ES_SYNC | TF_ES_READ,
                     EditOp::ReadSurroundingWord {
                         out: prev_slot.clone(),
+                        filename_mode: in_shell_rename,
                     },
                 );
                 let prev_word = prev_slot.borrow_mut().take();
@@ -1624,7 +1733,8 @@ impl UltiKeyTextService_Impl {
                         st.engine.hydrate_and_push(&word, ch).map(|o| o.text)
                     };
                     if let Some(new_text) = rehydrated {
-                        let underline = self.state.borrow().app_cfg.composition_underline;
+                        let underline =
+                            self.state.borrow().app_cfg.composition_underline && !in_shell_rename;
                         let applied = Rc::new(RefCell::new(false));
                         let _ = self.run_edit(
                             context,
@@ -1651,10 +1761,11 @@ impl UltiKeyTextService_Impl {
                 let was_composing = self.is_composing();
                 let (rendered, underline) = {
                     let mut st = self.state.borrow_mut();
-                    let ul = st.app_cfg.composition_underline;
+                    let ul = st.app_cfg.composition_underline && !in_shell_rename;
                     let text = if !st.macro_buf.is_empty()
                         || (st.engine.is_empty()
                             && st.app_cfg.has_macro_prefix(ch)
+                            && !(in_shell_rename && is_windows_illegal_filename_char(ch))
                             && (ch == ';' || !st.engine.is_in_code_context()))
                     {
                         st.macro_buf.push(ch);
@@ -1734,6 +1845,7 @@ impl UltiKeyTextService_Impl {
                     let fresh_rendered = {
                         let mut st = self.state.borrow_mut();
                         if st.app_cfg.has_macro_prefix(ch)
+                            && !(in_shell_rename && is_windows_illegal_filename_char(ch))
                             && (ch == ';' || !st.engine.is_in_code_context())
                         {
                             st.macro_buf.push(ch);
@@ -2094,7 +2206,13 @@ impl ITfKeyEventSink_Impl for UltiKeyTextService_Impl {
                         let digit = (b'0' + (vk - 0x60) as u8) as char;
                         st.engine.commit_with_boundary(digit);
                     } else if let Some(ch) = vk_to_us_qwerty(vk) {
-                        st.engine.commit_with_boundary(ch);
+                        if st.engine.is_filename_mode() && is_windows_illegal_filename_char(ch) {
+                            // Explorer rejects `\ / : * ? " < > |` with a balloon tip; never poison
+                            // code_passthrough / after_colon_no_space for the next Vietnamese word.
+                            st.engine.reset_all();
+                        } else {
+                            st.engine.commit_with_boundary(ch);
+                        }
                     } else {
                         st.engine.reset_all();
                     }

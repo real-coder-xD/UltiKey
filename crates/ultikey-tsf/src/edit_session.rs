@@ -15,9 +15,9 @@ use windows::Win32::UI::TextServices::{
     TF_SELECTIONSTYLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowExW, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetParent,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsChild, IsWindow, IsWindowVisible, SendMessageW,
+    EnumChildWindows, FindWindowExW, GA_PARENT, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetDesktopWindow, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible, SendMessageW,
 };
 use windows_core::{BOOL, Interface, PCWSTR, Result, implement};
 
@@ -310,6 +310,96 @@ pub(crate) fn is_win32_edit_hwnd(hwnd: HWND) -> bool {
     (style & ES_READONLY) == 0
 }
 
+/// Classify whether an ancestor class chain (starting from immediate parent upward) belongs to a
+/// Windows File Explorer / Desktop / Common File Dialog inline folder/file rename `Edit` control.
+/// Strictly excludes Explorer Address Bar, Explorer Search Box, Save As File-name ComboBox, and Notepad.
+pub(crate) fn classify_shell_rename_ancestors(ancestors: &[&str]) -> bool {
+    if ancestors.is_empty() {
+        return false;
+    }
+    for &cls in ancestors {
+        if cls.eq_ignore_ascii_case("ComboBox")
+            || cls.eq_ignore_ascii_case("ComboBoxEx32")
+            || cls.eq_ignore_ascii_case("Address Band Root")
+            || cls.eq_ignore_ascii_case("SearchEditBoxWrapperClass")
+            || cls.eq_ignore_ascii_case("Search Box")
+            || cls.eq_ignore_ascii_case("UniversalSearchBand")
+        {
+            return false;
+        }
+    }
+    let parent = ancestors[0];
+    if parent.eq_ignore_ascii_case("UIRenameEdit") {
+        return true;
+    }
+    if ancestors
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("SHELLDLL_DefView"))
+    {
+        return true;
+    }
+    if parent.eq_ignore_ascii_case("SysTreeView32")
+        && ancestors
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("NamespaceTreeControl"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns true if `hwnd` is a Windows Shell inline folder/file rename `Edit` control:
+/// - File Explorer folder view & Open/Save As dialog (`Edit` -> `DirectUIHWND` -> `SHELLDLL_DefView`)
+/// - Desktop icon rename (`Edit` -> `SysListView32` -> `SHELLDLL_DefView`)
+/// - File Explorer / File Dialog Navigation Pane (`Edit` -> `SysTreeView32` -> `NamespaceTreeControl`)
+pub(crate) fn is_shell_rename_edit_hwnd(hwnd: HWND) -> bool {
+    if !is_win32_edit_hwnd(hwnd) {
+        return false;
+    }
+    let desktop = unsafe { GetDesktopWindow() };
+    let mut chain: Vec<String> = Vec::with_capacity(6);
+    let mut cur = hwnd;
+    for _ in 0..6 {
+        let next = unsafe { GetAncestor(cur, GA_PARENT) };
+        if next.0.is_null() || next == cur || next == desktop {
+            break;
+        }
+        let cls = hwnd_class_name(next);
+        if cls.is_empty() {
+            break;
+        }
+        chain.push(cls);
+        cur = next;
+    }
+    let refs: Vec<&str> = chain.iter().map(String::as_str).collect();
+    classify_shell_rename_ancestors(&refs)
+}
+
+/// Characters forbidden by Windows NTFS/FAT/Shell in folder and file names.
+#[inline]
+pub(crate) fn is_windows_illegal_filename_char(ch: char) -> bool {
+    matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+/// Sanitize macro expansion text (e.g. `;date` -> `25/12/2026`, `;time` -> `19:09`, multi-line
+/// snippets) so it produces a valid single-line Windows folder/file name.
+pub(crate) fn sanitize_macro_for_filename(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '/' | ':' => out.push('-'),
+            '\r' | '\n' => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            '\\' | '*' | '?' | '"' | '<' | '>' | '|' => {}
+            _ => out.push(ch),
+        }
+    }
+    out.trim_end().to_string()
+}
+
 pub(crate) fn is_richedit_hwnd(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -451,6 +541,81 @@ pub(crate) fn win32_edit_text_before_caret(hwnd: HWND, max_u16: usize) -> Option
     Some(full[from..caret].to_vec())
 }
 
+/// Read the single character immediately AFTER a collapsed caret in a classic Win32 `Edit`
+/// control (used to guard against mid-word re-hydration like `da|ta` + `s` -> `dáta`).
+pub(crate) fn win32_edit_char_after_caret(hwnd: HWND) -> Option<char> {
+    if !is_win32_edit_hwnd(hwnd) {
+        return None;
+    }
+    let (start, end) = win32_edit_get_sel(hwnd);
+    if start != end {
+        return None;
+    }
+    let caret = start as usize;
+
+    let line = unsafe {
+        SendMessageW(
+            hwnd,
+            EM_LINEFROMCHAR,
+            Some(WPARAM(caret)),
+            Some(LPARAM(0)),
+        )
+        .0
+    };
+    if line >= 0 {
+        let line_start = unsafe {
+            SendMessageW(
+                hwnd,
+                EM_LINEINDEX,
+                Some(WPARAM(line as usize)),
+                Some(LPARAM(0)),
+            )
+            .0
+        };
+        if line_start >= 0 && (line_start as usize) <= caret {
+            let col = caret - (line_start as usize);
+            if col < WIN32_EDIT_LINE_CAP {
+                let mut line_buf = vec![0u16; WIN32_EDIT_LINE_CAP];
+                line_buf[0] = WIN32_EDIT_LINE_CAP as u16;
+                let copied = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        EM_GETLINE,
+                        Some(WPARAM(line as usize)),
+                        Some(LPARAM(line_buf.as_mut_ptr() as isize)),
+                    )
+                    .0
+                } as usize;
+                let avail = copied.min(line_buf.len());
+                if col < avail {
+                    let take = (avail - col).min(2);
+                    return char::decode_utf16(line_buf[col..col + take].iter().copied())
+                        .next()
+                        .and_then(std::result::Result::ok);
+                }
+                if col == avail && avail < WIN32_EDIT_LINE_CAP - 1 {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let total_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if total_len <= 0 || (total_len as usize) > WIN32_EDIT_FULL_CAP || caret >= (total_len as usize)
+    {
+        return None;
+    }
+    let mut full = vec![0u16; (total_len as usize) + 1];
+    let got = unsafe { GetWindowTextW(hwnd, &mut full) } as usize;
+    if caret >= got {
+        return None;
+    }
+    let take = (got - caret).min(2);
+    char::decode_utf16(full[caret..caret + take].iter().copied())
+        .next()
+        .and_then(std::result::Result::ok)
+}
+
 /// Atomically replace `delete_utf16_len` UTF-16 code units before the caret in a classic Win32
 /// `Edit` control with `insert_u16` (zero underline, zero CUAS `ITextStoreACP` store limitation,
 /// full Ctrl+Z undo support).
@@ -533,13 +698,30 @@ fn resolve_context_win32_edit_hwnd(context: &ITfContext, recorded: Option<isize>
     let view_hwnd = unsafe { context.GetActiveView().ok().and_then(|v| v.GetWnd().ok()) };
     if let Some(vh) = view_hwnd
         && !vh.0.is_null()
+        && unsafe { IsWindow(Some(vh)) }.as_bool()
     {
         if is_win32_edit_hwnd(vh) {
+            // During rapid Explorer Tab-to-next-folder rename, the previous Edit HWND may briefly
+            // remain alive while focus has already moved to the newly created sibling Edit HWND.
+            let focus = unsafe { GetFocus() };
+            if !focus.0.is_null() && focus != vh && is_win32_edit_hwnd(focus) {
+                return Some(focus);
+            }
             return Some(vh);
         }
         let focus = unsafe { GetFocus() };
-        if is_win32_edit_hwnd(focus) && unsafe { IsChild(vh, focus) }.as_bool() {
-            return Some(focus);
+        if is_win32_edit_hwnd(focus) {
+            if unsafe { IsChild(vh, focus) }.as_bool() {
+                return Some(focus);
+            }
+            let vh_cls = hwnd_class_name(vh);
+            if !is_native_inline_protected_class(&vh_cls) {
+                let r1 = unsafe { GetAncestor(vh, GA_ROOT) };
+                let r2 = unsafe { GetAncestor(focus, GA_ROOT) };
+                if !r1.0.is_null() && r1 == r2 {
+                    return Some(focus);
+                }
+            }
         }
         // Context explicitly belongs to a non-Edit HWND (e.g. RICHEDIT50W, Chrome, Word)
         return None;
@@ -559,6 +741,9 @@ pub struct CompositionSlot {
     /// When no-underline edits target a classic Win32 `Edit` control (Notepad/Explorer CUAS),
     /// pins the exact HWND so blur commits never modify a newly focused control.
     pub direct_edit_hwnd: Option<isize>,
+    /// Exact UTF-16 caret offset in `direct_edit_hwnd` right after the last direct edit.
+    /// Detects mouse-click cursor relocation immediately — even between identical words (`mục mục`).
+    pub direct_edit_caret: Option<u32>,
     /// Tracks text currently emitted via CUAS inline `SendInput` fallback on non-inline legacy
     /// windows (eliminates Windows' floating white green-arrow `MSCTFIME Composition` popup).
     pub cuas_inline_text: String,
@@ -588,6 +773,7 @@ impl CompositionSlot {
             composition: None,
             direct_text: String::new(),
             direct_edit_hwnd: None,
+            direct_edit_caret: None,
             cuas_inline_text: String::new(),
             cuas_inline_active: false,
             cuas_inline_hwnd: None,
@@ -602,6 +788,7 @@ impl CompositionSlot {
         self.composition = None;
         self.direct_text.clear();
         self.direct_edit_hwnd = None;
+        self.direct_edit_caret = None;
         self.cuas_inline_text.clear();
         self.cuas_inline_active = false;
         self.cuas_inline_hwnd = None;
@@ -680,6 +867,7 @@ pub enum EditOp {
     },
     ReadSurroundingWord {
         out: Rc<RefCell<Option<String>>>,
+        filename_mode: bool,
     },
     ReplacePrevAndStartComposition {
         replace_utf16_len: i32,
@@ -729,7 +917,9 @@ impl ITfEditSession_Impl for UltiKeyEditSession_Impl {
             EditOp::EndCompositionOnly => self.do_end_composition_only(ec),
             EditOp::InsertDirect { text } => self.do_insert_direct(ec, text),
             EditOp::CancelComposition { stale } => self.do_cancel_composition(ec, stale),
-            EditOp::ReadSurroundingWord { out } => self.do_read_surrounding_word(ec, out),
+            EditOp::ReadSurroundingWord { out, filename_mode } => {
+                self.do_read_surrounding_word(ec, out, *filename_mode)
+            }
             EditOp::ReplacePrevAndStartComposition {
                 replace_utf16_len,
                 text,
@@ -861,6 +1051,7 @@ impl UltiKeyEditSession_Impl {
         ec: u32,
         expected: &str,
         win32_edit: Option<HWND>,
+        expected_caret: Option<u32>,
     ) -> bool {
         if expected.is_empty() {
             return true;
@@ -868,6 +1059,12 @@ impl UltiKeyEditSession_Impl {
         let expected_u16: Vec<u16> = expected.encode_utf16().collect();
 
         if let Some(hwnd) = win32_edit {
+            if let Some(want) = expected_caret {
+                let (s, e) = win32_edit_get_sel(hwnd);
+                if s != e || s != want {
+                    return false;
+                }
+            }
             return win32_edit_text_before_caret(hwnd, expected_u16.len())
                 .is_some_and(|got| got == expected_u16);
         }
@@ -990,6 +1187,7 @@ impl UltiKeyEditSession_Impl {
                 let mut slot = self.slot.borrow_mut();
                 slot.direct_text.clear();
                 slot.direct_edit_hwnd = None;
+                slot.direct_edit_caret = None;
             }
             let comp = self.ensure_composition(ec)?;
             let range = unsafe { comp.GetRange()? };
@@ -1001,12 +1199,26 @@ impl UltiKeyEditSession_Impl {
             return self.set_caret_at_range_end(ec, &range);
         }
 
-        let (prev, recorded_hwnd) = {
+        let (prev, recorded_hwnd, expected_caret) = {
             let slot = self.slot.borrow();
-            (slot.direct_text.clone(), slot.direct_edit_hwnd)
+            (
+                slot.direct_text.clone(),
+                slot.direct_edit_hwnd,
+                slot.direct_edit_caret,
+            )
         };
+        if let Some(raw) = recorded_hwnd {
+            let focus = unsafe { GetFocus() };
+            if !focus.0.is_null() && focus.0 as isize != raw {
+                self.slot.borrow_mut().clear();
+                *stale.borrow_mut() = true;
+                return Ok(());
+            }
+        }
         let win32_edit = resolve_context_win32_edit_hwnd(&self.context, recorded_hwnd);
-        if !prev.is_empty() && !self.verify_direct_caret_matches(ec, &prev, win32_edit) {
+        if !prev.is_empty()
+            && !self.verify_direct_caret_matches(ec, &prev, win32_edit, expected_caret)
+        {
             self.slot.borrow_mut().clear();
             *stale.borrow_mut() = true;
             return Ok(());
@@ -1017,6 +1229,7 @@ impl UltiKeyEditSession_Impl {
             let mut slot = self.slot.borrow_mut();
             slot.direct_text = text.to_string();
             slot.direct_edit_hwnd = win32_edit.map(|h| h.0 as isize);
+            slot.direct_edit_caret = win32_edit.map(|h| win32_edit_get_sel(h).0);
         } else {
             self.slot.borrow_mut().clear();
             *stale.borrow_mut() = true;
@@ -1030,13 +1243,14 @@ impl UltiKeyEditSession_Impl {
         final_text: &str,
         boundary_fallback: Option<char>,
     ) -> Result<()> {
-        let (comp_opt, prev_direct, recorded_hwnd) = {
+        let (comp_opt, prev_direct, recorded_hwnd, expected_caret) = {
             let mut slot = self.slot.borrow_mut();
             slot.popups_before_word_start = None;
             (
                 slot.composition.take(),
                 std::mem::take(&mut slot.direct_text),
                 slot.direct_edit_hwnd.take(),
+                slot.direct_edit_caret.take(),
             )
         };
         if let Some(comp) = comp_opt {
@@ -1060,7 +1274,7 @@ impl UltiKeyEditSession_Impl {
             if del_len == 0 && ins_u16.is_empty() {
                 return Ok(());
             }
-            if !self.verify_direct_caret_matches(ec, &prev_direct, win32_edit) {
+            if !self.verify_direct_caret_matches(ec, &prev_direct, win32_edit, expected_caret) {
                 // Caret moved mid-word or user dragged a selection: never overwrite unrelated
                 // text or inject prefix-macro tails, and replace any active selection cleanly
                 // when emitting an eaten boundary key (Space/punctuation).
@@ -1086,6 +1300,7 @@ impl UltiKeyEditSession_Impl {
             let mut slot = self.slot.borrow_mut();
             slot.direct_text.clear();
             slot.direct_edit_hwnd = None;
+            slot.direct_edit_caret = None;
             slot.popups_before_word_start = None;
             slot.composition.take()
         };
@@ -1116,13 +1331,14 @@ impl UltiKeyEditSession_Impl {
     }
 
     fn do_cancel_composition(&self, ec: u32, stale: &Rc<RefCell<bool>>) -> Result<()> {
-        let (comp_opt, prev_direct, recorded_hwnd) = {
+        let (comp_opt, prev_direct, recorded_hwnd, expected_caret) = {
             let mut slot = self.slot.borrow_mut();
             slot.popups_before_word_start = None;
             (
                 slot.composition.take(),
                 std::mem::take(&mut slot.direct_text),
                 slot.direct_edit_hwnd.take(),
+                slot.direct_edit_caret.take(),
             )
         };
         if let Some(comp) = comp_opt {
@@ -1137,7 +1353,7 @@ impl UltiKeyEditSession_Impl {
             }
         } else if !prev_direct.is_empty() {
             let win32_edit = resolve_context_win32_edit_hwnd(&self.context, recorded_hwnd);
-            if self.verify_direct_caret_matches(ec, &prev_direct, win32_edit) {
+            if self.verify_direct_caret_matches(ec, &prev_direct, win32_edit, expected_caret) {
                 let del_len = prev_direct.encode_utf16().count() as i32;
                 let _ = self.do_replace_suffix_atomic(ec, del_len, &[], false, win32_edit);
             } else {
@@ -1174,8 +1390,49 @@ impl UltiKeyEditSession_Impl {
         Ok(Some(range))
     }
 
-    fn do_read_surrounding_word(&self, ec: u32, out: &Rc<RefCell<Option<String>>>) -> Result<()> {
+    fn do_read_surrounding_word(
+        &self,
+        ec: u32,
+        out: &Rc<RefCell<Option<String>>>,
+        filename_mode: bool,
+    ) -> Result<()> {
+        // For classic Win32 `Edit` controls (Windows 10 Notepad, Explorer Rename/Address/Search),
+        // read directly from the real Win32 `Edit` buffer instead of CUAS's transient `ITextStoreACP`
+        // cache (which never exposes committed Edit text and may retain stale post-commit text at ACP 0).
+        if let Some(hwnd) = resolve_context_win32_edit_hwnd(&self.context, None) {
+            if !is_win32_edit_password(hwnd)
+                && !win32_edit_char_after_caret(hwnd).is_some_and(char::is_alphabetic)
+                && let Some(u16s) = win32_edit_text_before_caret(hwnd, 16)
+                && !u16s.is_empty()
+            {
+                let s = String::from_utf16_lossy(&u16s);
+                if let Some(word) = extract_rehydratable_word_with_mode(&s, filename_mode) {
+                    *out.borrow_mut() = Some(word);
+                }
+            }
+            return Ok(());
+        }
+
         if let Some(caret) = self.get_collapsed_caret_range(ec)? {
+            // Never re-hydrate when the caret sits in the middle of a word (`da|ta`, `te|st`, `Th|ư`).
+            let after = unsafe { caret.Clone()? };
+            let mut shifted_after = 0i32;
+            if unsafe { after.ShiftEnd(ec, 2, &mut shifted_after, std::ptr::null()) }.is_ok()
+                && shifted_after > 0
+            {
+                let mut abuf = [0u16; 2];
+                let mut agot = 0u32;
+                if unsafe { after.GetText(ec, 0, &mut abuf, &mut agot) }.is_ok()
+                    && agot > 0
+                    && char::decode_utf16(abuf[..agot as usize].iter().copied())
+                        .next()
+                        .and_then(std::result::Result::ok)
+                        .is_some_and(char::is_alphabetic)
+                {
+                    return Ok(());
+                }
+            }
+
             let probe = unsafe { caret.Clone()? };
             let mut shifted = 0i32;
             if unsafe { probe.ShiftStart(ec, -10, &mut shifted, std::ptr::null()) }.is_ok()
@@ -1185,23 +1442,11 @@ impl UltiKeyEditSession_Impl {
                 let mut got = 0u32;
                 if unsafe { probe.GetText(ec, 0, &mut buf, &mut got) }.is_ok() && got > 0 {
                     let s = String::from_utf16_lossy(&buf[..got as usize]);
-                    if let Some(word) = extract_rehydratable_word(&s) {
+                    if let Some(word) = extract_rehydratable_word_with_mode(&s, filename_mode) {
                         *out.borrow_mut() = Some(word);
                     }
                     return Ok(());
                 }
-            }
-        }
-
-        // Win32 `Edit` fallback (Windows 10 Notepad / Explorer under CUAS where TSF exposes no history)
-        if let Some(hwnd) = resolve_context_win32_edit_hwnd(&self.context, None)
-            && !is_win32_edit_password(hwnd)
-            && let Some(u16s) = win32_edit_text_before_caret(hwnd, 16)
-            && !u16s.is_empty()
-        {
-            let s = String::from_utf16_lossy(&u16s);
-            if let Some(word) = extract_rehydratable_word(&s) {
-                *out.borrow_mut() = Some(word);
             }
         }
         Ok(())
@@ -1231,6 +1476,7 @@ impl UltiKeyEditSession_Impl {
                 slot.composition = None;
                 slot.direct_text = text.to_string();
                 slot.direct_edit_hwnd = Some(hwnd.0 as isize);
+                slot.direct_edit_caret = Some(win32_edit_get_sel(hwnd).0);
                 *applied.borrow_mut() = true;
             }
             return Ok(());
@@ -1297,6 +1543,7 @@ impl UltiKeyEditSession_Impl {
             slot.composition = Some(comp);
             slot.direct_text.clear();
             slot.direct_edit_hwnd = None;
+            slot.direct_edit_caret = None;
         } else {
             unsafe {
                 comp.EndComposition(ec)?;
@@ -1305,6 +1552,7 @@ impl UltiKeyEditSession_Impl {
             slot.composition = None;
             slot.direct_text = text.to_string();
             slot.direct_edit_hwnd = None;
+            slot.direct_edit_caret = None;
         }
         *applied.borrow_mut() = true;
         Ok(())
@@ -1333,7 +1581,13 @@ pub(crate) fn compute_utf16_diff(prev: &str, next: &str) -> (i32, Vec<u16>) {
 /// Extract a trailing alphabetic Vietnamese word right before the caret for re-hydration,
 /// rejecting tokens attached to code/identifier/URL/path/email/numeric connectors
 /// (`foo_ban`, `file.doc`, `https://site/ban`, `user@ban`, `std::con`, `v2ban`).
-pub(crate) fn extract_rehydratable_word(surrounding: &str) -> Option<String> {
+/// When `filename_mode` is true (Shell folder/file rename), `_`, leading `@`, and `digit + '.'`
+/// (`Thư_muc`, `@tai`, `01.bao`) are allowed as word boundaries while file extensions (`file.doc`)
+/// remain protected.
+pub(crate) fn extract_rehydratable_word_with_mode(
+    surrounding: &str,
+    filename_mode: bool,
+) -> Option<String> {
     let chars: Vec<char> = surrounding.chars().collect();
     if chars.is_empty() {
         return None;
@@ -1347,11 +1601,31 @@ pub(crate) fn extract_rehydratable_word(surrounding: &str) -> Option<String> {
     }
     if start > 0 {
         let prev = chars[start - 1];
-        if prev.is_ascii_digit() || matches!(prev, '_' | '.' | '/' | '\\' | '@' | ':') {
+        if prev.is_ascii_digit() || matches!(prev, '/' | '\\' | ':') {
             return None;
+        }
+        if prev == '_' && !filename_mode {
+            return None;
+        }
+        if prev == '@' {
+            let leading_at = start == 1 || chars[start - 2].is_whitespace();
+            if !(filename_mode && leading_at) {
+                return None;
+            }
+        }
+        if prev == '.' {
+            let after_digit_dot = filename_mode && start >= 2 && chars[start - 2].is_ascii_digit();
+            if !after_digit_dot {
+                return None;
+            }
         }
     }
     Some(chars[start..].iter().collect())
+}
+
+#[cfg(test)]
+pub(crate) fn extract_rehydratable_word(surrounding: &str) -> Option<String> {
+    extract_rehydratable_word_with_mode(surrounding, false)
 }
 
 #[cfg(test)]
@@ -1410,5 +1684,67 @@ mod tests {
         // two emojis sharing the exact same high surrogate (`0xD83D`: `😀` vs `😂`).
         assert_eq!(compute_utf16_diff("a😀", "a🎉"), (2, u16s("🎉")));
         assert_eq!(compute_utf16_diff("a😀", "a😂"), (2, u16s("😂")));
+    }
+
+    #[test]
+    fn shell_rename_classifier_macro_sanitizer_and_filename_rehydration() {
+        // Positive: Desktop, Explorer Folder View, UIProperty/UIRenameEdit, Nav Pane, Open/Save dialog
+        for chain in [
+            &["SysListView32", "SHELLDLL_DefView", "Progman"][..],
+            &["DirectUIHWND", "SHELLDLL_DefView", "CtrlNotifySink", "CabinetWClass"][..],
+            &["UIProperty", "DirectUIHWND", "SHELLDLL_DefView"][..],
+            &["UIRenameEdit", "DirectUIHWND"][..],
+            &["SysTreeView32", "NamespaceTreeControl", "DirectUIHWND"][..],
+            &["DirectUIHWND", "SHELLDLL_DefView", "DUIViewWndClassName", "#32770"][..],
+        ] {
+            assert!(
+                classify_shell_rename_ancestors(chain),
+                "expected shell rename for {chain:?}"
+            );
+        }
+
+        // Negative: Address Bar, Search Box, Save As File Name ComboBox, Notepad, Run dialog
+        for chain in [
+            &["ComboBox", "Address Band Root", "ReBarWindow32"][..],
+            &["DirectUIHWND", "SearchEditBoxWrapperClass", "Search Box", "UniversalSearchBand"][..],
+            &["ComboBox", "DUIViewWndClassName", "#32770"][..],
+            &["Notepad"][..],
+            &["ComboBox", "#32770"][..],
+            &[][..],
+        ] {
+            assert!(
+                !classify_shell_rename_ancestors(chain),
+                "unexpected shell rename match for {chain:?}"
+            );
+        }
+
+        // Macro filename sanitization
+        assert_eq!(sanitize_macro_for_filename("25/12/2026"), "25-12-2026");
+        assert_eq!(sanitize_macro_for_filename("19:09"), "19-09");
+        assert_eq!(
+            sanitize_macro_for_filename("25/12/2026 19:09"),
+            "25-12-2026 19-09"
+        );
+        assert_eq!(
+            sanitize_macro_for_filename("Dòng 1\nDòng 2: *?\"<>|"),
+            "Dòng 1 Dòng 2-"
+        );
+
+        // Filename-mode re-hydration allows `_`, leading `@`, and `digit + '.'` while blocking `.ext`
+        assert_eq!(
+            extract_rehydratable_word_with_mode("Thư_muc", true).as_deref(),
+            Some("muc")
+        );
+        assert_eq!(
+            extract_rehydratable_word_with_mode("01.bao", true).as_deref(),
+            Some("bao")
+        );
+        assert_eq!(
+            extract_rehydratable_word_with_mode("@tai", true).as_deref(),
+            Some("tai")
+        );
+        assert_eq!(extract_rehydratable_word_with_mode("file.doc", true), None);
+        assert_eq!(extract_rehydratable_word_with_mode("user@ban", true), None);
+        assert_eq!(extract_rehydratable_word_with_mode("v2ban", true), None);
     }
 }

@@ -848,7 +848,8 @@ impl TsfHarness {
         ComObject::new(svc)
     }
 
-    fn send_vk(&self, vk: u16) -> bool {
+    fn send_vk_shifted(&self, vk: u16, shift: bool) -> bool {
+        TEST_SHIFT_OVERRIDE.with(|c| *c.borrow_mut() = Some(shift));
         let key_sink: ITfKeyEventSink =
             ComObjectInterface::<ITfKeyEventSink>::as_interface_ref(&*self.svc).to_owned();
         let test_eat = unsafe {
@@ -867,6 +868,7 @@ impl TsfHarness {
         } else {
             false
         };
+        TEST_SHIFT_OVERRIDE.with(|c| *c.borrow_mut() = None);
         if !eaten {
             if let Some(hwnd) = self.child_hwnd {
                 if vk == VK_SPACE.0 {
@@ -882,7 +884,7 @@ impl TsfHarness {
                             let _ = SendMessageW(hwnd, WM_KEYUP, Some(WPARAM(VK_BACK.0 as usize)), Some(LPARAM(0xC000_0001_u32 as isize)));
                         }
                     }
-                } else if let Some(ch) = vk_to_us_qwerty_with_state(vk, false, false) {
+                } else if let Some(ch) = vk_to_us_qwerty_with_state(vk, shift, false) {
                     unsafe {
                         let _ = SendMessageW(hwnd, WM_CHAR, Some(WPARAM(ch as usize)), Some(LPARAM(1)));
                     }
@@ -895,7 +897,7 @@ impl TsfHarness {
                         text: " ".to_string(),
                     },
                 );
-            } else if let Some(ch) = vk_to_us_qwerty_with_state(vk, false, false) {
+            } else if let Some(ch) = vk_to_us_qwerty_with_state(vk, shift, false) {
                 let _ = self.svc.run_edit(
                     &self.context,
                     TF_ES_SYNC | TF_ES_READWRITE,
@@ -909,29 +911,37 @@ impl TsfHarness {
         eaten
     }
 
+    fn send_vk(&self, vk: u16) -> bool {
+        self.send_vk_shifted(vk, false)
+    }
+
     fn type_ascii(&self, s: &str) {
         let underline = self.svc.state.borrow().app_cfg.composition_underline;
         for ch in s.chars() {
-            let vk = match ch {
-                'a'..='z' => (ch.to_ascii_uppercase() as u8) as u16,
-                '0'..='9' => (ch as u8) as u16,
-                ' ' => VK_SPACE.0,
-                ';' => VK_OEM_1.0,
-                '.' => VK_OEM_PERIOD.0,
-                ',' => VK_OEM_COMMA.0,
-                '-' => VK_OEM_MINUS.0,
-                '=' => VK_OEM_PLUS.0,
-                '[' => VK_OEM_4.0,
-                ']' => VK_OEM_6.0,
-                '/' => VK_OEM_2.0,
-                '\\' => VK_OEM_5.0,
-                '\x08' => VK_BACK.0,
-                '\x1b' => VK_ESCAPE.0,
-                '\'' => VK_OEM_7.0,
-                '`' => VK_OEM_3.0,
+            let (vk, shift) = match ch {
+                'a'..='z' => ((ch.to_ascii_uppercase() as u8) as u16, false),
+                'A'..='Z' => ((ch as u8) as u16, true),
+                '0'..='9' => ((ch as u8) as u16, false),
+                ' ' => (VK_SPACE.0, false),
+                ';' => (VK_OEM_1.0, false),
+                ':' => (VK_OEM_1.0, true),
+                '.' => (VK_OEM_PERIOD.0, false),
+                ',' => (VK_OEM_COMMA.0, false),
+                '-' => (VK_OEM_MINUS.0, false),
+                '_' => (VK_OEM_MINUS.0, true),
+                '=' => (VK_OEM_PLUS.0, false),
+                '[' => (VK_OEM_4.0, false),
+                ']' => (VK_OEM_6.0, false),
+                '/' => (VK_OEM_2.0, false),
+                '\\' => (VK_OEM_5.0, false),
+                '@' => (b'2' as u16, true),
+                '\x08' => (VK_BACK.0, false),
+                '\x1b' => (VK_ESCAPE.0, false),
+                '\'' => (VK_OEM_7.0, false),
+                '`' => (VK_OEM_3.0, false),
                 _ => panic!("unsupported test char: {ch:?}"),
             };
-            let _ = self.send_vk(vk);
+            let _ = self.send_vk_shifted(vk, shift);
             if !underline {
                 assert_eq!(
                     self.open_compositions(),
@@ -2494,4 +2504,188 @@ fn cuas_floating_transitory_extension_bypasses_start_composition_and_guards_synt
             "Win32 Edit must never duplicate cumulative text (`ffafacface...`)"
         );
     }
+}
+
+#[test]
+fn shell_folder_rename_cursor_movement_and_special_cases_suite() {
+    let _guard = super::tests::TEST_COM_LOCK.lock().unwrap();
+    let mut h = TsfHarness::new_cuas_win32_edit(ES_AUTOHSCROLL, "", true, "explorer.exe");
+    let hwnd = h.child_hwnd.unwrap();
+    let hwnd_next = h.add_sibling_edit("Folder 2");
+
+    struct ResetShellFlag;
+    impl Drop for ResetShellFlag {
+        fn drop(&mut self) {
+            TEST_FORCE_SHELL_RENAME.with(|c| *c.borrow_mut() = false);
+        }
+    }
+    TEST_FORCE_SHELL_RENAME.with(|c| *c.borrow_mut() = true);
+    let _reset = ResetShellFlag;
+
+    // Even with global `composition_underline = true`, Shell Rename MUST use direct atomic
+    // Win32 Edit mode (zero open CUAS compositions, zero lost words on click-outside/cursor move).
+    h.set_underline(true);
+
+    // 1. Type Vietnamese folder name over "New folder" selection, verify text is ALREADY in
+    //    GetWindowTextW BEFORE Enter/blur (so clicking outside never drops the last word!)
+    h.reset_hwnd("New folder");
+    set_hwnd_sel(hwnd, 0, 10);
+    h.type_ascii("thuw mujc");
+    assert_eq!(h.open_compositions(), 0);
+    assert_eq!(
+        h.text(),
+        "thư mục",
+        "Shell Rename must synchronously hold full text in Edit before blur/Enter"
+    );
+
+    // 2. Move cursor via Left/Home mid-composition: commit synchronously, never teleport `"mục"`!
+    let eaten_left = h.send_vk(VK_LEFT.0);
+    assert!(!eaten_left, "VK_LEFT must pass through after synchronous commit");
+    assert!(!h.svc.is_composing());
+    assert_eq!(h.text(), "thư mục");
+
+    // Simulate cursor moved to position 0 (Home), insert `"01_"` + `"mowis "`
+    set_hwnd_sel(hwnd, 0, 0);
+    h.type_ascii("01_");
+    assert_eq!(h.text(), "01_thư mục");
+    // Move cursor to middle right after `"01_thư "` (pos 7), insert `"mowis "`
+    set_hwnd_sel(hwnd, 7, 7);
+    h.type_ascii("mowis ");
+    assert_eq!(h.text(), "01_thư mới mục");
+
+    // 3. Mouse-click cursor relocation mid-word:
+    //    3a. Click after `"thư"` (pos 6: `"01_thư| mới mục"`) while `"mục"` was composing ->
+    //        proactively clears stale state and re-hydrates `"thư"` + `s` -> `"thứ"`!
+    h.reset_hwnd("thư mục");
+    set_hwnd_sel(hwnd, 7, 7);
+    h.type_ascii(" mowis"); // `"thư mục mới"`, composing `"mới"` at caret 11
+    assert_eq!(h.text(), "thư mục mới");
+    set_hwnd_sel(hwnd, 3, 3); // mouse click right after `"thư"`
+    h.type_ascii("s");
+    assert_eq!(
+        h.text(),
+        "thứ mục mới",
+        "Mouse click after word must clear stale buffer and re-hydrate word at new cursor"
+    );
+
+    //    3b. Click in the MIDDLE of letters (`"da|ta"`) and type `s` -> MUST NOT re-hydrate `"da"` into `"dá"`!
+    h.reset_hwnd("data");
+    set_hwnd_sel(hwnd, 2, 2); // `"da|ta"`
+    h.type_ascii("s");
+    assert_eq!(
+        h.text(),
+        "dasta",
+        "Mid-word caret must NEVER re-hydrate preceding prefix (`dáta`)"
+    );
+
+    //    3c. Click between IDENTICAL words (`"mục mục"`): caret offset check catches relocation!
+    h.reset_hwnd("mục ");
+    set_hwnd_sel(hwnd, 4, 4);
+    h.type_ascii("mujc"); // `"mục mục"`, caret at 7
+    assert_eq!(h.text(), "mục mục");
+    set_hwnd_sel(hwnd, 3, 3); // mouse click after the FIRST `"mục"` (identical text, different offset!)
+    let eaten_esc = h.send_vk(VK_ESCAPE.0);
+    assert!(
+        !eaten_esc,
+        "Mouse click to identical earlier word must clear stale state so Esc cancels rename immediately"
+    );
+
+    //    3d. Drag-select a substring while composing and press Backspace / type replacement
+    h.reset_hwnd("thư ");
+    set_hwnd_sel(hwnd, 4, 4);
+    h.type_ascii("mujc"); // `"thư mục"`, composing `"mục"`
+    set_hwnd_sel(hwnd, 0, 3); // drag-select `"thư"`
+    let eaten_bs = h.send_vk(VK_BACK.0);
+    assert!(!eaten_bs, "Backspace over dragged selection must delete selection");
+    assert_eq!(h.text(), " mục");
+
+    set_hwnd_sel(hwnd, 0, 0);
+    h.type_ascii("duwj");
+    assert_eq!(h.text(), "dự mục");
+
+    // 4. Special folder naming patterns: `_`, `01.`, `1.2.`, `@`, Numpad digit mid-word
+    h.reset_hwnd("");
+    h.type_ascii("thuw_mujc_mowis");
+    assert_eq!(h.text(), "thư_mục_mới");
+
+    h.reset_hwnd("");
+    h.type_ascii("01.taif lieeuj");
+    assert_eq!(h.text(), "01.tài liệu");
+
+    h.reset_hwnd("");
+    h.type_ascii("1.2.kees hoachj");
+    assert_eq!(h.text(), "1.2.kế hoạch");
+
+    // Re-hydration after `_` and `01.` inside folder rename
+    h.reset_hwnd("thư_muc");
+    set_hwnd_sel(hwnd, 7, 7);
+    h.type_ascii("j");
+    assert_eq!(h.text(), "thư_mục");
+
+    h.reset_hwnd("01.bao");
+    set_hwnd_sel(hwnd, 6, 6);
+    h.type_ascii("s");
+    assert_eq!(h.text(), "01.báo");
+
+    // Numpad digit (`VK_NUMPAD1 = 0x61`) mid-word commits atomically as `"thư mục1"`
+    h.reset_hwnd("");
+    h.type_ascii("thuw mujc");
+    assert!(h.send_vk(0x61));
+    assert_eq!(h.text(), "thư mục1");
+    assert!(!h.svc.is_composing());
+
+    // 5. Illegal Windows filename chars (`/`, `\`, `:`) while composing MUST NOT be injected via
+    //    EM_REPLACESEL and MUST NOT poison code_passthrough for the next Vietnamese word!
+    h.reset_hwnd("");
+    h.type_ascii("thuw mujc");
+    let key_sink: ITfKeyEventSink =
+        ComObjectInterface::<ITfKeyEventSink>::as_interface_ref(&*h.svc).to_owned();
+    for illegal_vk in [VK_OEM_2.0, VK_OEM_5.0] {
+        let eat = unsafe {
+            key_sink
+                .OnTestKeyDown(&h.context, WPARAM(illegal_vk as usize), LPARAM(0))
+                .expect("OnTestKeyDown illegal")
+                .as_bool()
+        };
+        assert!(!eat, "Illegal filename char 0x{illegal_vk:X} must pass to Explorer tooltip, not EM_REPLACESEL");
+    }
+    assert_eq!(h.text(), "thư mục");
+    h.type_ascii(" mowis");
+    assert_eq!(
+        h.text(),
+        "thư mục mới",
+        "Rejected illegal filename char must never poison code_passthrough"
+    );
+
+    // 6. Macro sanitization in Shell Rename (`;date` -> no `/`, `;time` -> no `:`)
+    h.reset_hwnd("");
+    h.type_ascii(";date ");
+    let date_out = h.text();
+    assert!(
+        !date_out.contains('/') && date_out.contains('-'),
+        ";date in Shell Rename must sanitize '/' to '-', got {date_out:?}"
+    );
+    h.reset_hwnd("");
+    h.type_ascii(";time ");
+    let time_out = h.text();
+    assert!(
+        !time_out.contains(':') && time_out.contains('-'),
+        ";time in Shell Rename must sanitize ':' to '-', got {time_out:?}"
+    );
+
+    // 7. Rapid Tab transition to sibling Edit #2 while Edit #1 is still alive:
+    //    must immediately type into Edit #2 without corrupting Edit #1!
+    h.reset_hwnd("");
+    h.type_ascii("thuw mujc");
+    unsafe {
+        let _ = SetFocus(Some(hwnd_next));
+    }
+    set_hwnd_sel(hwnd_next, 0, 8); // `"Folder 2"` selected
+    h.type_ascii("baos caos");
+    assert_eq!(h.text(), "thư mục", "Edit #1 must remain intact after Tab focus move");
+    assert_eq!(
+        get_hwnd_text(hwnd_next),
+        "báo cáo",
+        "Edit #2 must cleanly replace its selection after rapid focus switch"
+    );
 }
