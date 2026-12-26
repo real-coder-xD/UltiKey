@@ -103,12 +103,15 @@ impl UltiKeyApp {
             .show(ui, |ui| {
                 let inner_w = ui.available_width();
                 ui.set_width(inner_w);
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .min_scrolled_height(log_h)
-                    .max_height(log_h)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
+                crate::ui_kit::themed_scroll_area(
+                    ui,
+                    p,
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(log_h)
+                        .max_height(log_h)
+                        .stick_to_bottom(true),
+                    |ui| {
                         ui.set_width(ui.available_width());
                         let filtered: Vec<&String> = self
                             .log_lines

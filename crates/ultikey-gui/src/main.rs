@@ -34,7 +34,7 @@ use ui_kit::{
     apply_visuals, card_divider, custom_white_titlebar, draw_brand_badge, icon_action_button,
     icon_action_button_width, keycap_badge, keycap_badge_width, nav_item, page_header,
     primary_button, section_card, section_card_icon, segmented_control_width, setting_row,
-    split_row, status_dot, toggle_switch, vector_arrow_right,
+    split_row, status_dot, themed_scroll_area, toggle_switch, vector_arrow_right,
 };
 use ultikey_core::app_memory::{
     clear_app_states, default_app_states_path, load_app_states, remove_app_state, set_app_state,
@@ -1061,10 +1061,13 @@ impl eframe::App for UltiKeyApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                ScrollArea::vertical()
-                    .id_salt(("central_scroll", self.active_tab))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                themed_scroll_area(
+                    ui,
+                    &p,
+                    ScrollArea::vertical()
+                        .id_salt(("central_scroll", self.active_tab))
+                        .auto_shrink([false, false]),
+                    |ui| {
                         egui::Frame::NONE
                             .inner_margin(Margin::symmetric(24, 18))
                             .show(ui, |ui| {
@@ -1077,7 +1080,8 @@ impl eframe::App for UltiKeyApp {
                                 }
                                 ui.add_space(12.0);
                             });
-                    });
+                    },
+                );
             });
     }
 }

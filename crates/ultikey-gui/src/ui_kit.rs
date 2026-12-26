@@ -138,13 +138,42 @@ pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
         s.bar_outer_margin = 3.0;
         s.bar_inner_margin = 4.0;
         s.handle_min_length = 28.0;
-        s.dormant_handle_opacity = 0.22;
-        s.active_handle_opacity = 0.36;
-        s.interact_handle_opacity = 0.58;
+        s.dormant_handle_opacity = 0.45;
+        s.active_handle_opacity = 0.65;
+        s.interact_handle_opacity = 0.92;
         s.dormant_background_opacity = 0.0;
         s.active_background_opacity = 0.0;
-        s.interact_background_opacity = 0.10;
+        s.interact_background_opacity = 0.25;
     });
+}
+
+/// Apply UltiKey's periwinkle-indigo (`#656FAA`) scrollbar palette to the outer `ui`
+/// while restoring the original widget visuals inside the scrollable content closure.
+pub fn themed_scroll_area<R>(
+    ui: &mut Ui,
+    p: &Palette,
+    scroll: egui::ScrollArea,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let saved_widgets = ui.visuals().widgets.clone();
+    let saved_extreme_bg = ui.visuals().extreme_bg_color;
+    {
+        let vis = ui.visuals_mut();
+        vis.extreme_bg_color = p.accent_soft;
+        vis.widgets.inactive.fg_stroke.color = Color32::from_rgb(138, 146, 196);
+        vis.widgets.hovered.fg_stroke.color = p.accent;
+        vis.widgets.active.fg_stroke.color = Color32::from_rgb(78, 88, 146);
+    }
+    let out = scroll.show(ui, |ui| {
+        let vis = ui.visuals_mut();
+        vis.widgets = saved_widgets.clone();
+        vis.extreme_bg_color = saved_extreme_bg;
+        add_contents(ui)
+    });
+    let vis = ui.visuals_mut();
+    vis.widgets = saved_widgets;
+    vis.extreme_bg_color = saved_extreme_bg;
+    out
 }
 
 /// Smooth animated modern pill toggle switch (macOS / Windows 11 style).
