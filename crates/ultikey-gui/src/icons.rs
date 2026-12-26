@@ -1,6 +1,6 @@
 // Rust | crates/ultikey-gui/src/icons.rs | Crisp 32-bit ARGB tray (V/E) & window (U) icons
 
-use eframe::egui::IconData;
+use eframe::egui::{self, ColorImage, IconData, TextureHandle, TextureOptions};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateBitmap,
@@ -341,39 +341,250 @@ const PALETTE_BRAND_U: BadgePalette = BadgePalette {
     glyph: Rgb::from_u8(255, 255, 255),
 };
 
-const PALETTE_VI: BadgePalette = BadgePalette {
-    top: Rgb::from_u8(229, 46, 56),    // #E52E38 crisp crimson red
-    bottom: Rgb::from_u8(198, 28, 38), // #C61C26 subtle depth
-    glyph: Rgb::from_u8(255, 255, 255),
-};
-
-const PALETTE_EN: BadgePalette = BadgePalette {
-    top: Rgb::from_u8(46, 118, 245),   // #2E76F5 crisp modern blue
-    bottom: Rgb::from_u8(29, 88, 214), // #1D58D6 subtle depth
-    glyph: Rgb::from_u8(255, 255, 255),
-};
-
 fn render_brand_icon(size: i32) -> Option<(HICON, Vec<u8>)> {
     let rgba = render_badge_rgba(size.max(1) as usize, "U", PALETTE_BRAND_U, 0.16);
     let hicon = rgba_to_hicon(size, &rgba)?;
     Some((hicon, rgba))
 }
 
-/// Render a crisp subtly-rounded `V` (red) / `E` (blue) system tray `HICON` with 1px breathing
-/// margin and native TrueType-hinted grayscale `Segoe UI` Bold typography.
+#[inline]
+fn sd_box(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = (x1 - x0) * 0.5;
+    let hy = (y1 - y0) * 0.5;
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)
+}
+
+/// Signed distance (in pixel units at `size`) to a pixel-grid-snapped, razor-sharp solid `V` or `E`.
+/// All horizontal/vertical edges snap to integer pixels at 16px so there is ZERO muddy blur or outline bleed.
+#[inline]
+fn sd_tray_letter_px(px: f32, py: f32, size: f32, vietnamese: bool) -> f32 {
+    let sc = size / 16.0;
+    if vietnamese {
+        // Bold symmetric V matching E's 13px height (y = 2..15 at 16px) and heavy stroke weight.
+        let top_y = (2.0 * sc).round();
+        let bot_y = (15.0 * sc).round();
+        let h = (bot_y - top_y).max(1.0);
+        let t = ((py - top_y) / h).clamp(0.0, 1.0);
+        let cx = size * 0.5;
+        // Outer half-width tapers cleanly from 6.5 -> 1.7; bold horizontal leg width = 3.4px
+        let outer_hw = (6.5 - 4.8 * t) * sc;
+        let stroke_w = 3.4 * sc;
+        let inner_hw = outer_hw - stroke_w;
+        let dx = (px - cx).abs();
+
+        let inv_cos = (1.0f32 + (4.8f32 / 13.0f32).powi(2)).sqrt();
+        let d_outer = (dx - outer_hw) / inv_cos;
+        let d_inner = (inner_hw - dx) / inv_cos;
+        let d_legs = d_outer.max(d_inner);
+        let d_caps = (top_y - py).max(py - bot_y);
+        d_legs.max(d_caps)
+    } else {
+        // Exact integer pixel-grid bold E at 16px: x=2..14 (12px), y=2..15 (13px),
+        // 4px stem, three 3px bold bars, two 2px crisp transparent cutouts (3+2+3+2+3 = 13).
+        let x0 = (2.0 * sc).round();
+        let x_stem = (6.0 * sc).round();
+        let x_mid = (12.0 * sc).round();
+        let x_right = (14.0 * sc).round();
+        let y0 = (2.0 * sc).round();
+        let y1 = (5.0 * sc).round();
+        let y2 = (7.0 * sc).round();
+        let y3 = (10.0 * sc).round();
+        let y4 = (12.0 * sc).round();
+        let y5 = (15.0 * sc).round();
+
+        let d_stem = sd_box(px, py, x0, y0, x_stem, y5);
+        let d_top = sd_box(px, py, x0, y0, x_right, y1);
+        let d_mid = sd_box(px, py, x0, y2, x_mid, y3);
+        let d_bot = sd_box(px, py, x0, y4, x_right, y5);
+        d_stem.min(d_top).min(d_mid).min(d_bot)
+    }
+}
+
+/// Render a razor-sharp solid colored `V` (crimson `#E02424`) / `E` (brand indigo `#656FAA`)
+/// transparent-background tray icon — zero muddy outline, zero subpixel smudge on Light or Dark taskbars.
+fn render_outlined_ve_rgba(size: usize, vietnamese: bool) -> Vec<u8> {
+    let s = size.max(1) as f32;
+    let col = if vietnamese {
+        Rgb::from_u8(224, 36, 36) // #E02424 crisp crimson red V
+    } else {
+        Rgb::from_u8(101, 111, 170) // #656FAA brand icon indigo E
+    };
+
+    const SUB: usize = 4;
+    const INV_SUB: f32 = 1.0 / ((SUB * SUB) as f32);
+
+    let mut rgba = vec![0u8; size * size * 4];
+    for py_i in 0..size {
+        for px_i in 0..size {
+            let mut hits = 0.0f32;
+            for sy in 0..SUB {
+                let py = py_i as f32 + (sy as f32 + 0.5) / (SUB as f32);
+                for sx in 0..SUB {
+                    let px = px_i as f32 + (sx as f32 + 0.5) / (SUB as f32);
+                    if sd_tray_letter_px(px, py, s, vietnamese) <= 0.0 {
+                        hits += 1.0;
+                    }
+                }
+            }
+
+            let alpha = (hits * INV_SUB).clamp(0.0, 1.0);
+            if alpha <= 1e-4 {
+                continue;
+            }
+            // Straight (unpremultiplied) pure RGB for CreateIconIndirect (zero dark edge contamination)
+            let idx = (py_i * size + px_i) * 4;
+            rgba[idx] = (col.0 * 255.0 + 0.5) as u8;
+            rgba[idx + 1] = (col.1 * 255.0 + 0.5) as u8;
+            rgba[idx + 2] = (col.2 * 255.0 + 0.5) as u8;
+            rgba[idx + 3] = (alpha * 255.0 + 0.5) as u8;
+        }
+    }
+    rgba
+}
+
+/// Render a minimalist outlined `V` / `E` system tray `HICON` (transparent background, pure white
+/// interior, crisp 1px dark/indigo outline) matching the classic modern Windows tray style.
 /// Caller owns the returned `HICON` and must free it with `DestroyIcon` on exit.
 pub fn render_ve_tray_icon(vietnamese: bool) -> Option<HICON> {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
-    let (glyph, pal) = if vietnamese {
-        ("V", PALETTE_VI)
-    } else {
-        ("E", PALETTE_EN)
-    };
-    let rgba = render_badge_rgba(size as usize, glyph, pal, 0.15);
+    let rgba = render_outlined_ve_rgba(size as usize, vietnamese);
     rgba_to_hicon(size, &rgba)
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+
+/// Decode embedded `assets/icon.png` into straight 8-bit RGBA pixels `(width, height, rgba)`.
+pub fn decode_app_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for px in raw.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for px in raw.chunks_exact(2) {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &g in raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+/// High-quality exact area-integrating downsampler in premultiplied RGBA space.
+/// Eliminates OpenGL non-mipmapped `512 -> 36 / 18` bilinear aliasing (jaggies) completely.
+fn downsample_rgba_area(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let dw = dw.max(1);
+    let dh = dh.max(1);
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    let scale_x = sw as f64 / dw as f64;
+    let scale_y = sh as f64 / dh as f64;
+
+    for dy in 0..dh {
+        let sy0 = dy as f64 * scale_y;
+        let sy1 = (dy + 1) as f64 * scale_y;
+        let iy0 = sy0.floor() as u32;
+        let iy1 = (sy1.ceil() as u32).min(sh);
+        for dx in 0..dw {
+            let sx0 = dx as f64 * scale_x;
+            let sx1 = (dx + 1) as f64 * scale_x;
+            let ix0 = sx0.floor() as u32;
+            let ix1 = (sx1.ceil() as u32).min(sw);
+
+            let mut acc_r = 0.0f64;
+            let mut acc_g = 0.0f64;
+            let mut acc_b = 0.0f64;
+            let mut acc_a = 0.0f64;
+            let mut total_w = 0.0f64;
+
+            for sy in iy0..iy1 {
+                let wy = (sy1.min((sy + 1) as f64) - sy0.max(sy as f64)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row_off = (sy * sw) as usize;
+                for sx in ix0..ix1 {
+                    let wx = (sx1.min((sx + 1) as f64) - sx0.max(sx as f64)).max(0.0);
+                    let w = wx * wy;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let idx = (row_off + sx as usize) * 4;
+                    let a = src[idx + 3] as f64 / 255.0;
+                    acc_r += (src[idx] as f64) * a * w;
+                    acc_g += (src[idx + 1] as f64) * a * w;
+                    acc_b += (src[idx + 2] as f64) * a * w;
+                    acc_a += a * w;
+                    total_w += w;
+                }
+            }
+
+            let dst_idx = ((dy * dw + dx) * 4) as usize;
+            if total_w > 0.0 && acc_a > 1e-6 {
+                let avg_a = (acc_a / total_w).clamp(0.0, 1.0);
+                out[dst_idx] = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_idx + 1] = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_idx + 2] = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_idx + 3] = (avg_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Decode and area-downsample `assets/icon.png` into unmultiplied RGBA at exact physical pixel size.
+pub fn app_icon_rgba_sized(px_size: u32) -> Option<Vec<u8>> {
+    let (w, h, rgba) = decode_app_icon_rgba()?;
+    let sz = px_size.clamp(16, 256);
+    Some(downsample_rgba_area(&rgba, w, h, sz, sz))
+}
+
+/// Upload a razor-smooth area-filtered `assets/icon.png` texture at exact physical pixel size `px_size`.
+pub fn load_app_icon_texture_sized(
+    ctx: &egui::Context,
+    name: &str,
+    px_size: u32,
+) -> Option<TextureHandle> {
+    let sz = px_size.clamp(16, 256);
+    let smooth = app_icon_rgba_sized(sz)?;
+    let img = ColorImage::from_rgba_unmultiplied([sz as usize, sz as usize], &smooth);
+    Some(ctx.load_texture(name, img, TextureOptions::LINEAR))
+}
+
 pub fn create_window_icon() -> Option<IconData> {
+    if let Some((w, h, rgba)) = decode_app_icon_rgba() {
+        let smooth = downsample_rgba_area(&rgba, w, h, 64, 64);
+        return Some(IconData {
+            rgba: smooth,
+            width: 64,
+            height: 64,
+        });
+    }
     let (hicon, rgba) = render_brand_icon(64)?;
     unsafe {
         let _ = DestroyIcon(hicon);
@@ -439,27 +650,66 @@ mod tests {
         assert_ne!(vi.0, en.0);
 
         for sz in [16usize, 20, 24, 32] {
-            let v_rgba = render_badge_rgba(sz, "V", PALETTE_VI, 0.15);
-            let e_rgba = render_badge_rgba(sz, "E", PALETTE_EN, 0.15);
-            let v_bright = v_rgba
+            let v_rgba = render_outlined_ve_rgba(sz, true);
+            let e_rgba = render_outlined_ve_rgba(sz, false);
+            // Transparent outer corners (no solid square box)
+            assert_eq!(v_rgba[3], 0, "V top-left corner must be transparent at {sz}px");
+            assert_eq!(e_rgba[3], 0, "E top-left corner must be transparent at {sz}px");
+            let v_red_fill = v_rgba
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|px| px[3] == 255 && px[0] > 210 && px[1] > 180 && px[2] > 180)
+                .filter(|px| px[3] == 255 && px[0] == 224 && px[1] == 36 && px[2] == 36)
                 .count();
-            let e_bright = e_rgba
+            let e_indigo_fill = e_rgba
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|px| px[3] == 255 && px[0] > 180 && px[1] > 180 && px[2] > 210)
+                .filter(|px| px[3] == 255 && px[0] == 101 && px[1] == 111 && px[2] == 170)
                 .count();
-            assert!(v_bright >= 10, "V glyph missing at {sz}px ({v_bright} bright px)");
-            assert!(e_bright >= 10, "E glyph missing at {sz}px ({e_bright} bright px)");
+            // E cutout between top and middle bars (y=5..7, x=10 at 16px) must be 100% clean transparent
+            let e_cutout_idx = ((6 * sz / 16) * sz + (10 * sz / 16)) * 4;
+            assert_eq!(e_rgba[e_cutout_idx + 3], 0, "E inner cutout must be clean transparent at {sz}px");
+            assert!(v_red_fill >= 48, "V bold crimson glyph too thin at {sz}px ({v_red_fill})");
+            assert!(e_indigo_fill >= 90, "E bold indigo glyph too thin at {sz}px ({e_indigo_fill})");
         }
 
         unsafe {
             let _ = DestroyIcon(vi);
             let _ = DestroyIcon(en);
         }
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_and_area_downsamples_smoothly() {
+        let (w, h, rgba) = decode_app_icon_rgba().expect("assets/icon.png must decode");
+        assert_eq!((w, h), (512, 512));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+        // Identity downsample preserves bytes exactly
+        assert_eq!(downsample_rgba_area(&rgba, w, h, w, h), rgba);
+
+        // Exact physical sizes (18px titlebar, 36px sidebar, 64px window icon) have smooth AA corners
+        for sz in [18u32, 36, 64] {
+            let ds = downsample_rgba_area(&rgba, w, h, sz, sz);
+            assert_eq!(ds.len(), (sz * sz * 4) as usize);
+            let opaque = ds.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
+            let transparent = ds.as_chunks::<4>().0.iter().filter(|p| p[3] == 0).count();
+            let aa = ds
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 0 && p[3] < 255)
+                .count();
+            assert!(opaque > (sz * sz / 2) as usize, "missing opaque body at {sz}px");
+            assert!(aa >= 8, "expected smooth anti-aliased corner pixels at {sz}px, got {aa}");
+            if sz >= 36 {
+                assert!(transparent >= 4, "expected transparent rounded corners at {sz}px");
+            }
+        }
+
+        let win_icon = create_window_icon().expect("window icon must build from assets/icon.png");
+        assert_eq!((win_icon.width, win_icon.height), (64, 64));
+        assert_eq!(win_icon.rgba.len(), 64 * 64 * 4);
     }
 }

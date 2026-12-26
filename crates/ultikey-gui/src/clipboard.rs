@@ -3,14 +3,117 @@
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 
+const CF_BITMAP: u32 = 2;
+const CF_METAFILEPICT: u32 = 3;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_ENHMETAFILE: u32 = 14;
+const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardMacroSnapshot {
+    Empty,
+    PlainText(String),
+    PreserveNonText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardMacroKind {
+    Empty,
+    PlainText,
+    PreserveNonText,
+}
+
+pub(crate) fn classify_clipboard_for_macro(
+    format_count: i32,
+    has_unicode_text: bool,
+    has_non_text_payload: bool,
+) -> ClipboardMacroKind {
+    if format_count <= 0 {
+        ClipboardMacroKind::Empty
+    } else if has_non_text_payload || !has_unicode_text {
+        ClipboardMacroKind::PreserveNonText
+    } else {
+        ClipboardMacroKind::PlainText
+    }
+}
+
+/// Inspect the current Clipboard safely before a fast macro paste:
+/// - `Empty`: Clipboard has 0 formats (caller must clear it after paste).
+/// - `PlainText(s)`: Clipboard holds text with no image/file formats (safe to restore `s`).
+/// - `PreserveNonText`: Clipboard holds an image (`CF_DIB`/`CF_BITMAP`), copied files (`CF_HDROP`),
+///   other binary payload, or is locked — caller MUST fall back to `SendInput` instead of overwriting.
+pub fn inspect_clipboard_for_macro_paste() -> ClipboardMacroSnapshot {
+    if !open_clipboard_with_retry() {
+        return ClipboardMacroSnapshot::PreserveNonText;
+    }
+    unsafe {
+        let count = CountClipboardFormats();
+        let has_unicode = IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok();
+        let has_non_text = [
+            CF_DIB,
+            CF_DIBV5,
+            CF_BITMAP,
+            CF_HDROP,
+            CF_ENHMETAFILE,
+            CF_METAFILEPICT,
+        ]
+        .iter()
+        .any(|&fmt| IsClipboardFormatAvailable(fmt).is_ok());
+
+        let snapshot = match classify_clipboard_for_macro(count, has_unicode, has_non_text) {
+            ClipboardMacroKind::Empty => ClipboardMacroSnapshot::Empty,
+            ClipboardMacroKind::PreserveNonText => ClipboardMacroSnapshot::PreserveNonText,
+            ClipboardMacroKind::PlainText => {
+                let text = (|| -> Option<String> {
+                    let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+                    if handle.0.is_null() {
+                        return None;
+                    }
+                    let hglobal = HGLOBAL(handle.0);
+                    let max_u16 = GlobalSize(hglobal) / std::mem::size_of::<u16>();
+                    if max_u16 == 0 {
+                        return None;
+                    }
+                    let ptr = GlobalLock(hglobal) as *const u16;
+                    if ptr.is_null() {
+                        return None;
+                    }
+                    let raw_slice = std::slice::from_raw_parts(ptr, max_u16);
+                    let len = raw_slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+                    let s = String::from_utf16_lossy(&raw_slice[..len]);
+                    let _ = GlobalUnlock(hglobal);
+                    Some(s)
+                })();
+                match text {
+                    Some(s) => ClipboardMacroSnapshot::PlainText(s),
+                    None => ClipboardMacroSnapshot::PreserveNonText,
+                }
+            }
+        };
+        let _ = CloseClipboard();
+        snapshot
+    }
+}
+
+pub fn clear_clipboard() -> bool {
+    if !open_clipboard_with_retry() {
+        return false;
+    }
+    unsafe {
+        let ok = EmptyClipboard().is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
 
 fn open_clipboard_with_retry() -> bool {
     for attempt in 0..4 {
@@ -185,5 +288,31 @@ mod tests {
         assert_eq!(&dib[40..44], &[0, 0, 255, 255]);
         // Second stored row is original top row (blue) with opaque alpha
         assert_eq!(&dib[48..52], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn classify_clipboard_for_macro_protects_images_files_and_empty_clipboard() {
+        assert_eq!(
+            classify_clipboard_for_macro(0, false, false),
+            ClipboardMacroKind::Empty
+        );
+        assert_eq!(
+            classify_clipboard_for_macro(2, true, false),
+            ClipboardMacroKind::PlainText
+        );
+        // Screenshot (CF_DIB) or Explorer file (CF_HDROP) must never be overwritten by macro paste
+        assert_eq!(
+            classify_clipboard_for_macro(1, false, true),
+            ClipboardMacroKind::PreserveNonText
+        );
+        assert_eq!(
+            classify_clipboard_for_macro(3, true, true),
+            ClipboardMacroKind::PreserveNonText
+        );
+        // Unknown non-Unicode binary format
+        assert_eq!(
+            classify_clipboard_for_macro(1, false, false),
+            ClipboardMacroKind::PreserveNonText
+        );
     }
 }

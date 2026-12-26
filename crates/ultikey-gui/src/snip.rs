@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use ultikey_core::logger::{LogLevel, log_line};
@@ -21,18 +21,20 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT,
     VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-    GetCursorPos, GetSystemMetrics, GetWindowLongW, GetWindowRect, GWL_EXSTYLE, HWND_TOPMOST,
-    IDC_CROSS, IDC_HAND, IsIconic, IsWindowVisible, LoadCursorW, MSG, PostQuitMessage,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, HWND_TOPMOST, IDC_CROSS,
+    IDC_HAND, IsIconic, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SW_SHOW, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    TranslateMessage, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -40,14 +42,15 @@ use windows_core::{BOOL, PCWSTR};
 
 const SNIP_OVERLAY_CLASS: &str = "UltiKeySnipOverlayClass";
 const MIN_SNIP_EXTENT: i32 = 3;
+const WM_APP_SNIP_KEY: u32 = WM_APP + 77;
 
-// UltiKey Settings Light Frosted Monochrome Theme tokens (BGRA order for 32-bpp DIBs)
+// UltiKey Settings Light Frosted Indigo Theme tokens (BGRA order for 32-bpp DIBs)
 const COL_GLASS_TINT: [u8; 4] = [250, 247, 245, 220];      // frosted light glass ~86%
 const COL_BADGE_TINT: [u8; 4] = [250, 247, 245, 232];      // crisp light frosted badge ~91%
 const COL_TRACK_BG: [u8; 4] = [234, 229, 225, 196];        // segmented track recessed fill
 const COL_BORDER: [u8; 4] = [208, 200, 194, 225];          // subtle cool hairline border
 const COL_DIVIDER: [u8; 4] = [212, 205, 199, 200];         // vertical hairline divider
-const COL_ACCENT: [u8; 4] = [70, 62, 58, 255];             // Palette::light().accent RGB(58,62,70)
+const COL_ACCENT: [u8; 4] = [170, 111, 101, 255];          // Brand icon indigo RGB(101,111,170) #656FAA
 const COL_HOVER: [u8; 4] = [228, 221, 215, 220];           // soft cool-gray hover
 const COL_VI_RED: [u8; 4] = [40, 34, 214, 255];            // Palette::light().vi_red RGB(214,34,40)
 const COL_TEXT_PRIMARY_REF: u32 = 0x001B_1614;             // COLORREF(0x00BBGGRR) for RGB(20,22,27)
@@ -55,6 +58,40 @@ const COL_TEXT_SECONDARY_REF: u32 = 0x0048_3E3A;           // COLORREF for RGB(5
 const COL_TEXT_WHITE_REF: u32 = 0x00FF_FFFF;
 
 static SNIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SNIP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn is_snip_active() -> bool {
+    SNIP_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub(crate) fn is_snip_control_vk(vk: u16) -> bool {
+    vk == VK_ESCAPE.0
+        || vk == VK_RETURN.0
+        || vk == VK_SPACE.0
+        || matches!(vk, 0x31..=0x33)
+}
+
+/// Forward a snip control key (`Esc`, `Enter`, `Space`, `1`, `2`, `3`) straight to the active
+/// overlay HWND from the low-level keyboard hook so keyboard shortcuts work reliably even if
+/// Windows denied foreground focus transfer from the previous app.
+pub fn dispatch_snip_key(vk: u16) -> bool {
+    if !SNIP_ACTIVE.load(Ordering::SeqCst) || !is_snip_control_vk(vk) {
+        return false;
+    }
+    let raw = SNIP_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut _)),
+            WM_APP_SNIP_KEY,
+            WPARAM(vk as usize),
+            LPARAM(0),
+        );
+    }
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnipMode {
@@ -110,7 +147,7 @@ impl SnipRect {
         }
     }
 
-    pub fn to_win_rect(&self) -> RECT {
+    pub fn to_win_rect(self) -> RECT {
         RECT {
             left: self.left,
             top: self.top,
@@ -381,17 +418,8 @@ impl SnipSession {
                 dst[off..off + row_bytes].copy_from_slice(&self.orig_bgra[off..off + row_bytes]);
             }
 
-            // Crisp UltiKey monochrome frame: 1px outer slate hairline + 2px bright white border
+            // Crisp UltiKey indigo frame matching app theme (#656FAA + inner white contrast hairline)
             let white = [0xFFu8, 0xFF, 0xFF, 0xFF];
-            let slate_hairline = [54u8, 46, 42, 230];
-            draw_rect_outline(
-                dst,
-                self.vw,
-                self.vh,
-                SnipRect::new(rc.left - 1, rc.top - 1, rc.right + 1, rc.bottom + 1),
-                1,
-                slate_hairline,
-            );
             if self.mode == SnipMode::Window {
                 draw_rect_outline(dst, self.vw, self.vh, rc, 2, COL_ACCENT);
                 draw_rect_outline(
@@ -403,7 +431,15 @@ impl SnipSession {
                     white,
                 );
             } else {
-                draw_rect_outline(dst, self.vw, self.vh, rc, 2, white);
+                draw_rect_outline(dst, self.vw, self.vh, rc, 2, COL_ACCENT);
+                draw_rect_outline(
+                    dst,
+                    self.vw,
+                    self.vh,
+                    SnipRect::new(rc.left + 2, rc.top + 2, rc.right - 2, rc.bottom - 2),
+                    1,
+                    [255, 255, 255, 190],
+                );
                 let g = (6.0 * self.dpi_scale).round() as i32;
                 if rc.width() >= g * 3 && rc.height() >= g * 3 {
                     let half = g / 2;
@@ -679,6 +715,7 @@ fn blur_backdrop_region(buf: &mut [u8], vw: i32, vh: i32, rc: SnipRect, radius: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_soft_shadow(
     buf: &mut [u8],
     vw: i32,
@@ -1348,7 +1385,7 @@ unsafe extern "system" fn snip_overlay_wndproc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_APP_SNIP_KEY => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
                 unsafe {
@@ -1402,6 +1439,7 @@ unsafe extern "system" fn snip_overlay_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            SNIP_HWND.store(0, Ordering::SeqCst);
             unsafe {
                 PostQuitMessage(0);
             }
@@ -1603,10 +1641,32 @@ fn run_snip_session_blocking() -> SnipOutcome {
             return SnipOutcome::Failed("CreateWindowExW(SnipOverlay) thất bại".to_string());
         };
 
+        SNIP_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+
+        // Reliably acquire foreground & keyboard focus. Only AttachThreadInput when foreground
+        // belongs to ANOTHER process (never attach to UltiKey's own GUI thread).
+        let prev_fg = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        let fg_tid = if !prev_fg.0.is_null() {
+            GetWindowThreadProcessId(prev_fg, Some(&mut fg_pid))
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let same_process = fg_pid == GetCurrentProcessId();
+        let attached = !same_process
+            && fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), vx, vy, vw, vh, SWP_SHOWWINDOW);
+        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
         let _ = InvalidateRect(Some(hwnd), None, false);
 
         let mut msg = MSG::default();
@@ -1614,6 +1674,7 @@ fn run_snip_session_blocking() -> SnipOutcome {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        SNIP_HWND.store(0, Ordering::SeqCst);
     }
 
     let finished = ACTIVE_SESSION.with(|cell| cell.borrow_mut().take());
@@ -1675,6 +1736,7 @@ where
                 log_line(LogLevel::Error, "ultikey-gui", None, "Panic inside snip overlay");
                 SnipOutcome::Failed("Lỗi nội bộ khi chụp màn hình".to_string())
             });
+            SNIP_HWND.store(0, Ordering::SeqCst);
             SNIP_ACTIVE.store(false, Ordering::SeqCst);
             on_done(outcome);
         });
@@ -1688,6 +1750,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snip_control_vk_matches_exact_overlay_keys() {
+        assert!(is_snip_control_vk(VK_ESCAPE.0));
+        assert!(is_snip_control_vk(VK_RETURN.0));
+        assert!(is_snip_control_vk(VK_SPACE.0));
+        assert!(is_snip_control_vk(0x31));
+        assert!(is_snip_control_vk(0x32));
+        assert!(is_snip_control_vk(0x33));
+        assert!(!is_snip_control_vk(0x34));
+        assert!(!is_snip_control_vk(b'A' as u16));
+        assert!(!is_snip_control_vk(VK_SHIFT.0));
+    }
 
     #[test]
     fn normalize_selection_rect_handles_all_drag_directions_and_clamping() {

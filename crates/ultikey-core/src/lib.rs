@@ -10,7 +10,9 @@ pub mod phonotactics;
 pub mod tables;
 
 use english_dict::is_english_override;
-use phonotactics::{is_plausible_vietnamese, is_valid_coda, is_valid_initial};
+use phonotactics::{
+    is_plausible_vietnamese_with_opts, is_valid_coda, is_valid_initial_with_opts,
+};
 use serde::{Deserialize, Serialize};
 use tables::{BaseVowel, Tone, decompose_vowel};
 
@@ -41,6 +43,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub bracket_shortcuts: bool,
     #[serde(default)]
+    pub allow_fjzw_consonants: bool,
+    #[serde(default)]
     pub ignore_words: Vec<String>,
     pub enabled: bool,
 }
@@ -54,6 +58,7 @@ impl Default for EngineConfig {
             english_dict_override: true,
             quick_telex: false,
             bracket_shortcuts: false,
+            allow_fjzw_consonants: false,
             ignore_words: Vec::new(),
             enabled: true,
         }
@@ -176,6 +181,9 @@ pub struct TypingEngine {
     undo_trigger: Option<(char, usize, usize)>,
     /// Tracks whether `ư` in the current syllable came from standalone Telex `w` (so `ww` -> `w`).
     standalone_w_idx: Option<usize>,
+    /// True when user explicitly removed tone via Telex `z` or VNI `0` (allows checked-coda words
+    /// with vowel diacritics like `việt`+`z` -> `viêt`, `được`+`z` -> `đươc` to commit cleanly).
+    tone_explicitly_cleared: bool,
     /// Tracks whether any Vietnamese transformation (tone, circumflex, breve, horn, đ) happened.
     has_mark: bool,
     /// Active inside non-whitespace code/URL/path/email tokens (`foo_bar_baz`, `0xDEAD_BEEF`,
@@ -209,6 +217,7 @@ impl TypingEngine {
             undo_locked: false,
             undo_trigger: None,
             standalone_w_idx: None,
+            tone_explicitly_cleared: false,
             has_mark: false,
             code_passthrough: false,
             after_dot_no_space: false,
@@ -237,6 +246,7 @@ impl TypingEngine {
         self.undo_locked = false;
         self.undo_trigger = None;
         self.standalone_w_idx = None;
+        self.tone_explicitly_cleared = false;
         self.has_mark = false;
         self.word_after_digit_dot = false;
     }
@@ -592,8 +602,8 @@ impl TypingEngine {
                     );
                 let hit_english_dict =
                     self.config.english_dict_override && is_english_override(&raw_str);
-                let invalid_vi =
-                    self.config.auto_restore_english && !self.validate_syllable(true);
+                let invalid_vi = self.config.auto_restore_english
+                    && !self.validate_syllable(!self.tone_explicitly_cleared);
                 if bare_quick_gg || hit_digit_dot_ext || hit_english_dict || invalid_vi {
                     self.restored_raw = true;
                 }
@@ -966,6 +976,7 @@ impl TypingEngine {
                 if tone == Tone::None {
                     if self.tone != Tone::None {
                         self.tone = Tone::None;
+                        self.tone_explicitly_cleared = true;
                         return true;
                     }
                     return false;
@@ -973,6 +984,7 @@ impl TypingEngine {
                 if self.tone == tone {
                     // Double-tap same tone key -> undo tone and append literal char (e.g. `ass` -> `as`, `texx` -> `tex`)
                     self.tone = Tone::None;
+                    self.tone_explicitly_cleared = false;
                     self.cells.push(CharCell {
                         ch,
                         upper: ch.is_uppercase(),
@@ -981,6 +993,7 @@ impl TypingEngine {
                     return true;
                 }
                 self.tone = tone;
+                self.tone_explicitly_cleared = false;
                 self.has_mark = true;
                 return true;
             }
@@ -1107,6 +1120,7 @@ impl TypingEngine {
             '0' => {
                 if self.tone != Tone::None {
                     self.tone = Tone::None;
+                    self.tone_explicitly_cleared = true;
                     true
                 } else {
                     false
@@ -1152,11 +1166,13 @@ impl TypingEngine {
         }
         if self.tone == tone {
             self.tone = Tone::None;
+            self.tone_explicitly_cleared = false;
             self.cells.push(CharCell { ch, upper: false });
             self.finish_undo();
             return true;
         }
         self.tone = tone;
+        self.tone_explicitly_cleared = false;
         self.has_mark = true;
         true
     }
@@ -1172,12 +1188,13 @@ impl TypingEngine {
             _ => return false,
         };
 
-        // Vietnamese triphthong `oeo` (`ngoèo`, `khoẻo`, `ngoeo`): when the nucleus is `oe` with no
-        // coda, pressing `o` appends literal `o` rather than turning `o` into invalid `ôe`.
+        // Vietnamese triphthongs `oeo`/`oao` (`ngoèo`, `khoẻo`, `ngoào`, `ngoao`): when the nucleus
+        // is `oe` or `oa` with no coda, pressing `o` appends literal `o` rather than turning `o`
+        // into invalid `ôe`/`ôa`.
         if target_ascii == 'o' && coda.is_empty() && vowel_indices.len() == 2 {
             let b0 = decompose_vowel(self.cells[vowel_indices[0]].ch).map(|x| x.0);
             let b1 = decompose_vowel(self.cells[vowel_indices[1]].ch).map(|x| x.0);
-            if b0 == Some(BaseVowel::O) && b1 == Some(BaseVowel::E) {
+            if b0 == Some(BaseVowel::O) && matches!(b1, Some(BaseVowel::E | BaseVowel::A)) {
                 return false;
             }
         }
@@ -1325,9 +1342,17 @@ impl TypingEngine {
                     }
                     BaseVowel::UHorn => {
                         if self.standalone_w_idx == Some(idx) && raw_ch.eq_ignore_ascii_case(&'w') {
-                            // Undo standalone `w` -> `ư` back to literal `w` (`ww` -> `w`)
+                            // Undo standalone `w` -> `ư` back to literal `w` (`ww` -> `w`).
+                            // When `allow_fjzw_consonants` is ON and `ww` is at word start, keep
+                            // editing unlocked so Telex users can type `wwas` -> `wá`, `wwaf` -> `wà`.
                             self.cells[idx].ch = if upper { 'W' } else { 'w' };
-                            self.finish_undo();
+                            self.standalone_w_idx = None;
+                            if self.config.allow_fjzw_consonants && idx == 0 && self.cells.len() == 1
+                            {
+                                self.has_mark = false;
+                            } else {
+                                self.finish_undo();
+                            }
                             return true;
                         }
                         self.cells[idx].ch = BaseVowel::U.compose(Tone::None, upper);
@@ -1379,14 +1404,20 @@ impl TypingEngine {
         if self.apply_breve_only(raw_ch) {
             return true;
         }
-        // Telex standalone `w` -> `ư` (e.g., `w` -> `ư`, `tw` -> `tư`, `nhw` -> `như`).
+        // Telex standalone `w` -> `ư` (e.g., `w` -> `ư`, `tw` -> `tư`, `nhw` -> `như`,
+        // `giw` -> `giư` -> `giữ`/`giữa`/`giường`).
         // Exclude `qu` because `quư` does not exist in Vietnamese (`quw` stays `quw`).
         if allow_standalone_u_horn {
             let parts = self.parse_parts();
-            if parts.vowels().is_empty()
-                && parts.coda().is_empty()
-                && parts.initial() != "qu"
-                && is_valid_initial(parts.initial())
+            let is_bare_gi = self.cells.len() == 2
+                && self.cells[0].ch.eq_ignore_ascii_case(&'g')
+                && self.cells[1].ch.eq_ignore_ascii_case(&'i')
+                && self.tone == Tone::None;
+            if is_bare_gi
+                || (parts.vowels().is_empty()
+                    && parts.coda().is_empty()
+                    && parts.initial() != "qu"
+                    && is_valid_initial_with_opts(parts.initial(), self.config.allow_fjzw_consonants))
             {
                 let upper = raw_ch.is_uppercase();
                 let idx = self.cells.len();
@@ -1479,7 +1510,9 @@ impl TypingEngine {
         let initial = parts.initial();
         let vowel_indices = parts.vowels();
         let coda = parts.coda();
-        if !is_valid_initial(initial) || !is_valid_coda(coda) {
+        if !is_valid_initial_with_opts(initial, self.config.allow_fjzw_consonants)
+            || !is_valid_coda(coda)
+        {
             return false;
         }
         // Any remaining non-coda trailing characters after a second vowel block -> invalid
@@ -1496,13 +1529,14 @@ impl TypingEngine {
             }
         }
         let active_vi_mark = self.tone != Tone::None || self.has_structural_cell_mark();
-        is_plausible_vietnamese(
+        is_plausible_vietnamese_with_opts(
             initial,
             &bases[..base_len],
             coda,
             self.tone,
             active_vi_mark,
             is_final,
+            self.config.allow_fjzw_consonants,
         )
     }
 
@@ -2031,5 +2065,47 @@ mod tests {
             );
         }
         eng.set_filename_mode(false);
+    }
+
+    #[test]
+    fn allow_fjzw_consonants_toggle_controls_spellcheck_initials() {
+        let mut strict = TypingEngine::new(EngineConfig {
+            method: InputMethod::Telex,
+            allow_fjzw_consonants: false,
+            ..Default::default()
+        });
+        assert_eq!(type_word(&mut strict, "fas"), "fas");
+        assert_eq!(type_word(&mut strict, "jowf"), "jowf");
+        assert_eq!(type_word(&mut strict, "zoos"), "zoos");
+        // Default strict mode: `ww` undo locks the word so `wwas` stays `was`
+        assert_eq!(type_word(&mut strict, "wwas"), "was");
+
+        let mut lax = TypingEngine::new(EngineConfig {
+            method: InputMethod::Telex,
+            allow_fjzw_consonants: true,
+            ..Default::default()
+        });
+        assert_eq!(type_word(&mut lax, "fas"), "fá");
+        assert_eq!(type_word(&mut lax, "jowf"), "jờ");
+        assert_eq!(type_word(&mut lax, "zoos"), "zố");
+        assert_eq!(type_word(&mut lax, "zootj"), "zột");
+        // Full Telex `ww` initial unlock: `wwas` -> `wá`, `wwaf` -> `wà`, `WWAS` -> `WÁ`,
+        // while English `was` stays protected by dict and `uwas` -> `ứa` works cleanly.
+        assert_eq!(type_word(&mut lax, "wwas"), "wá");
+        assert_eq!(type_word(&mut lax, "wwaf"), "wà");
+        assert_eq!(type_word(&mut lax, "WWAS"), "WÁ");
+        assert_eq!(type_word(&mut lax, "was"), "was");
+        assert_eq!(type_word(&mut lax, "uwas"), "ứa");
+
+        // VNI mode with f, j, w, z initials
+        let mut vni_lax = TypingEngine::new(EngineConfig {
+            method: InputMethod::Vni,
+            allow_fjzw_consonants: true,
+            ..Default::default()
+        });
+        assert_eq!(type_word(&mut vni_lax, "fa1"), "fá");
+        assert_eq!(type_word(&mut vni_lax, "ja2"), "jà");
+        assert_eq!(type_word(&mut vni_lax, "wa1"), "wá");
+        assert_eq!(type_word(&mut vni_lax, "zo6"), "zô");
     }
 }

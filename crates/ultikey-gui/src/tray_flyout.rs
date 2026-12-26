@@ -8,19 +8,15 @@ use std::time::{Duration, Instant, SystemTime};
 use ultikey_core::config::AppConfig;
 use ultikey_core::converter::{tcvn3_to_unicode, vni_windows_to_unicode};
 use ultikey_core::{InputMethod, ToneStyle};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmSetWindowAttribute,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS, FW_BOLD, FW_NORMAL,
-    FW_SEMIBOLD, GetDC, GetDeviceCaps, GetMonitorInfoW, HGDIOBJ, InvalidateRect, LOGPIXELSX,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS, FW_BOLD,
+    FW_NORMAL, FW_SEMIBOLD, GetDC, GetDeviceCaps, GetMonitorInfoW, HGDIOBJ, LOGPIXELSX,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    ReleaseDC, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -28,19 +24,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST,
-    IDC_ARROW,
-    IDC_HAND, IsWindowVisible, LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_SHOWWINDOW,
-    SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSW,
-    WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
+    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::PCWSTR;
 
 const FLYOUT_CLASS: &str = "UltiKeyModernTrayFlyoutClass";
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const WM_APP_FLYOUT_REPAINT: u32 = WM_APP + 11;
 const LOGICAL_W: f32 = 304.0;
 const LOGICAL_H: f32 = 468.0;
+const SHADOW_PAD: f32 = 8.0;
+const CARD_RADIUS: f32 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlyoutNavTarget {
@@ -217,6 +216,31 @@ unsafe impl Send for FlyoutState {}
 static FLYOUT: Mutex<Option<FlyoutState>> = Mutex::new(None);
 static CLASS_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn hotkey_badge_logical_width(label: &str) -> f32 {
+    if label.len() >= 14 {
+        104.0
+    } else if label.len() >= 10 {
+        88.0
+    } else {
+        66.0
+    }
+}
+
+pub fn repaint_if_visible() {
+    let hwnd = FLYOUT
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.hwnd));
+    if let Some(h) = hwnd
+        && !h.0.is_null()
+        && unsafe { IsWindowVisible(h).as_bool() }
+    {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APP_FLYOUT_REPAINT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -287,16 +311,21 @@ pub fn toggle_or_show(
     }
 
     let scale = monitor_dpi_scale(anchor);
-    let w = (LOGICAL_W * scale).round() as i32;
-    let h = (LOGICAL_H * scale).round() as i32;
+    let card_w = (LOGICAL_W * scale).round() as i32;
+    let card_h = (LOGICAL_H * scale).round() as i32;
+    let pad_px = (SHADOW_PAD * scale).round() as i32;
+    let win_w = card_w + pad_px * 2;
+    let win_h = card_h + pad_px * 2;
 
-    let hwnd = ensure_flyout_window(w, h, scale, shared_cfg, cfg_path, Arc::new(on_event));
+    let hwnd = ensure_flyout_window(win_w, win_h, scale, shared_cfg, cfg_path, Arc::new(on_event));
     if hwnd.0.is_null() {
         return;
     }
 
-    // Clamp cleanly to monitor work area so the flyout sits right above the tray without clipping.
-    let (pos_x, pos_y) = compute_clamped_pos(anchor, w, h, (8.0 * scale).round() as i32);
+    // Clamp visible card cleanly to monitor work area so the flyout sits right above the tray without clipping.
+    let (card_x, card_y) = compute_clamped_pos(anchor, card_w, card_h, (8.0 * scale).round() as i32);
+    let pos_x = card_x - pad_px;
+    let pos_y = card_y - pad_px;
 
     if let Ok(mut guard) = FLYOUT.lock()
         && let Some(st) = guard.as_mut()
@@ -308,19 +337,20 @@ pub fn toggle_or_show(
         st.toast = None;
     }
 
+    render_flyout(hwnd, Some(POINT { x: pos_x, y: pos_y }));
+
     unsafe {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
             pos_x,
             pos_y,
-            w,
-            h,
+            win_w,
+            win_h,
             SWP_SHOWWINDOW,
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -414,7 +444,6 @@ fn ensure_flyout_window(
 
     if !CLASS_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         let wc = WNDCLASSW {
-            style: CS_DROPSHADOW,
             lpfnWndProc: Some(flyout_wndproc),
             hInstance: hinstance,
             lpszClassName: PCWSTR(cls_w.as_ptr()),
@@ -427,7 +456,7 @@ fn ensure_flyout_window(
 
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             PCWSTR(cls_w.as_ptr()),
             PCWSTR::null(),
             WS_POPUP | WS_CLIPSIBLINGS,
@@ -443,17 +472,6 @@ fn ensure_flyout_window(
     }) else {
         return HWND::default();
     };
-
-    // Crisp square outer corners (no rounding) on both Windows 10 and Windows 11.
-    let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            std::mem::size_of_val(&corner_pref) as u32,
-        );
-    }
 
     let cfg_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
     if let Ok(mut guard) = FLYOUT.lock() {
@@ -483,6 +501,8 @@ struct Canvas<'a> {
     w: i32,
     h: i32,
     scale: f32,
+    ox: f32,
+    oy: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -526,10 +546,10 @@ impl<'a> Canvas<'a> {
     /// Anti-aliased filled + optional stroked rounded rectangle using exact rounded-box SDF.
     fn round_rect(&mut self, r: RectF, radius: f32, fill: Option<Rgb>, stroke: Option<(Rgb, f32)>) {
         let s = self.scale;
-        let x0 = r.x * s;
-        let y0 = r.y * s;
-        let x1 = r.right() * s;
-        let y1 = r.bottom() * s;
+        let x0 = (r.x + self.ox) * s;
+        let y0 = (r.y + self.oy) * s;
+        let x1 = (r.right() + self.ox) * s;
+        let y1 = (r.bottom() + self.oy) * s;
         let cx = (x0 + x1) * 0.5;
         let cy = (y0 + y1) * 0.5;
         let hw = (x1 - x0) * 0.5;
@@ -568,8 +588,8 @@ impl<'a> Canvas<'a> {
 
     fn circle(&mut self, cx_l: f32, cy_l: f32, r_l: f32, fill: Option<Rgb>, stroke: Option<(Rgb, f32)>) {
         let s = self.scale;
-        let cx = cx_l * s;
-        let cy = cy_l * s;
+        let cx = (cx_l + self.ox) * s;
+        let cy = (cy_l + self.oy) * s;
         let r = r_l * s;
         let sw = stroke.map(|(_, w)| w * s).unwrap_or(0.0);
 
@@ -602,10 +622,10 @@ impl<'a> Canvas<'a> {
     /// Anti-aliased line segment with rounded caps via capsule SDF.
     fn line(&mut self, x0_l: f32, y0_l: f32, x1_l: f32, y1_l: f32, width_l: f32, c: Rgb) {
         let s = self.scale;
-        let x0 = x0_l * s;
-        let y0 = y0_l * s;
-        let x1 = x1_l * s;
-        let y1 = y1_l * s;
+        let x0 = (x0_l + self.ox) * s;
+        let y0 = (y0_l + self.oy) * s;
+        let x1 = (x1_l + self.ox) * s;
+        let y1 = (y1_l + self.oy) * s;
         let hr = (width_l * s) * 0.5;
 
         let min_x = (x0.min(x1) - hr - 2.0).floor().max(0.0) as i32;
@@ -633,11 +653,41 @@ impl<'a> Canvas<'a> {
 
     fn hline(&mut self, x0_l: f32, x1_l: f32, y_l: f32, c: Rgb) {
         let s = self.scale;
-        let y = (y_l * s).round() as i32;
-        let x0 = (x0_l * s).round().max(0.0) as i32;
-        let x1 = (x1_l * s).round().min((self.w - 1) as f32) as i32;
+        let y = ((y_l + self.oy) * s).round() as i32;
+        let x0 = ((x0_l + self.ox) * s).round().max(0.0) as i32;
+        let x1 = ((x1_l + self.ox) * s).round().min((self.w - 1) as f32) as i32;
         for x in x0..=x1 {
             self.blend_px(x, y, c, 1.0);
+        }
+    }
+
+    /// Alpha-composite an unmultiplied RGBA image (exact physical pixels) onto the canvas.
+    fn blit_rgba(&mut self, dst_x: i32, dst_y: i32, src_w: i32, src_h: i32, rgba: &[u8]) {
+        for sy in 0..src_h {
+            let py = dst_y + sy;
+            if py < 0 || py >= self.h {
+                continue;
+            }
+            for sx in 0..src_w {
+                let px = dst_x + sx;
+                if px < 0 || px >= self.w {
+                    continue;
+                }
+                let off = ((sy * src_w + sx) * 4) as usize;
+                if off + 3 >= rgba.len() {
+                    continue;
+                }
+                let a = rgba[off + 3];
+                if a == 0 {
+                    continue;
+                }
+                self.blend_px(
+                    px,
+                    py,
+                    Rgb(rgba[off], rgba[off + 1], rgba[off + 2]),
+                    a as f32 / 255.0,
+                );
+            }
         }
     }
 
@@ -785,10 +835,10 @@ fn draw_text(
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, col.colorref());
         let mut rc = RECT {
-            left: (r.x * scale).round() as i32,
-            top: (r.y * scale).round() as i32,
-            right: (r.right() * scale).round() as i32,
-            bottom: (r.bottom() * scale).round() as i32,
+            left: ((r.x + SHADOW_PAD) * scale).round() as i32,
+            top: ((r.y + SHADOW_PAD) * scale).round() as i32,
+            right: ((r.right() + SHADOW_PAD) * scale).round() as i32,
+            bottom: ((r.bottom() + SHADOW_PAD) * scale).round() as i32,
         };
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         DrawTextW(
@@ -802,7 +852,14 @@ fn draw_text(
     }
 }
 
-fn paint_flyout(hwnd: HWND) {
+#[inline]
+fn rounded_box_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, rad: f32) -> f32 {
+    let dx = (px - cx).abs() - (hw - rad);
+    let dy = (py - cy).abs() - (hh - rad);
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad
+}
+
+fn render_flyout(hwnd: HWND, dst_pos: Option<POINT>) {
     let (scale, hover, toast, cfg) = {
         let Ok(guard) = FLYOUT.lock() else {
             return;
@@ -814,36 +871,36 @@ fn paint_flyout(hwnd: HWND) {
         (st.dpi_scale, st.hover, st.toast.clone(), cfg)
     };
 
-    let w = (LOGICAL_W * scale).round() as i32;
-    let h = (LOGICAL_H * scale).round() as i32;
+    let card_w = (LOGICAL_W * scale).round() as i32;
+    let card_h = (LOGICAL_H * scale).round() as i32;
+    let pad_px = (SHADOW_PAD * scale).round() as i32;
+    let w = card_w + pad_px * 2;
+    let h = card_h + pad_px * 2;
     let layout = Layout::compute();
 
-    // Monochrome white / gray / charcoal palette matching UltiKey Control Panel
-    let bg_card = Rgb(246, 246, 248);
+    // Brand Light + Periwinkle Indigo (#656FAA) palette matching UltiKey Control Panel (ui_kit::Palette::light_opaque)
+    let bg_card = Rgb(241, 243, 247);
     let surface_white = Rgb(255, 255, 255);
-    let surface_hover = Rgb(236, 236, 240);
-    let border_col = Rgb(226, 226, 232);
-    let divider_col = Rgb(232, 232, 236);
-    let active_dark = Rgb(40, 42, 46);
-    let active_dark_hover = Rgb(28, 30, 34);
-    let text_primary = Rgb(24, 24, 27);
-    let text_secondary = Rgb(82, 82, 91);
-    let text_muted = Rgb(113, 113, 122);
-    let ok_green = Rgb(22, 163, 74);
-    let danger_red = Rgb(220, 38, 38);
-    let danger_bg = Rgb(238, 238, 242);
+    let surface_hover = Rgb(233, 236, 242);
+    let border_col = Rgb(218, 222, 230);
+    let divider_col = Rgb(228, 232, 238);
+    let active_dark = Rgb(101, 111, 170);
+    let active_dark_hover = Rgb(84, 94, 152);
+    let text_primary = Rgb(20, 22, 27);
+    let text_secondary = Rgb(58, 62, 72);
+    let text_muted = Rgb(86, 92, 104);
+    let ok_green = Rgb(101, 111, 170);
+    let switch_off = Rgb(198, 204, 214);
+    let danger_red = Rgb(214, 34, 40);
+    let danger_bg = Rgb(253, 242, 243);
     let danger_bg_hover = Rgb(254, 226, 226);
+    let danger_border = Rgb(245, 185, 188);
 
     unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        if hdc.0.is_null() {
-            return;
-        }
-
-        let mem_dc = CreateCompatibleDC(Some(hdc));
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         if mem_dc.0.is_null() {
-            let _ = EndPaint(hwnd, &ps);
+            let _ = ReleaseDC(None, screen_dc);
             return;
         }
         let bmi = BITMAPINFO {
@@ -863,7 +920,7 @@ fn paint_flyout(hwnd: HWND) {
         let Ok(dib) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
         else {
             let _ = DeleteDC(mem_dc);
-            let _ = EndPaint(hwnd, &ps);
+            let _ = ReleaseDC(None, screen_dc);
             return;
         };
         let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
@@ -875,48 +932,49 @@ fn paint_flyout(hwnd: HWND) {
                 w,
                 h,
                 scale,
+                ox: SHADOW_PAD,
+                oy: SHADOW_PAD,
             };
             cv.clear(bg_card);
 
-            // Crisp square outer 1px border (no outer corner rounding)
-            cv.round_rect(
-                RectF::new(0.5, 0.5, LOGICAL_W - 1.0, LOGICAL_H - 1.0),
-                0.0,
-                None,
-                Some((Rgb(212, 212, 218), 1.0)),
-            );
-
-            // 1. Header: Monochrome borderless U badge + "UltiKey" + "v0.2" + (i)
-            let badge = RectF::new(14.0, 13.0, 24.0, 24.0);
-            cv.round_rect(badge, 3.0, Some(Rgb(44, 46, 50)), None);
-            cv.round_rect(
-                RectF::new(16.5, 15.5, 19.0, 19.0),
-                2.0,
-                Some(Rgb(20, 22, 26)),
-                None,
-            );
+            // 1. Header: Real embedded brand icon (assets/icon.png) + "UltiKey" + "v0.2" + (i)
+            let icon_px = (24.0 * scale).round().clamp(16.0, 96.0) as u32;
+            let icon_x = ((14.0 + SHADOW_PAD) * scale).round() as i32;
+            let icon_y = ((13.0 + SHADOW_PAD) * scale).round() as i32;
+            let mut drew_brand_png = false;
+            if let Some(rgba) = crate::icons::app_icon_rgba_sized(icon_px) {
+                cv.blit_rgba(icon_x, icon_y, icon_px as i32, icon_px as i32, &rgba);
+                drew_brand_png = true;
+            }
+            if !drew_brand_png {
+                let badge = RectF::new(14.0, 13.0, 24.0, 24.0);
+                cv.round_rect(badge, 5.0, Some(active_dark), None);
+            }
             let info_hover = hover == Some(HitId::InfoBtn);
             cv.circle(
                 layout.info_btn.cx(),
                 layout.info_btn.cy(),
                 9.0,
                 if info_hover { Some(surface_hover) } else { None },
-                Some((text_muted, 1.15)),
+                Some((if info_hover { active_dark } else { text_muted }, 1.15)),
             );
 
-            // 2. Status bar strip (TSF live indicator + Win+Space badge or Clipboard toast)
+            // 2. Status bar strip (live per-app V/E indicator + toggle hotkey badge or Clipboard toast)
+            let is_vi = crate::hook_engine::current_ve_is_vi();
+            let hk_label = cfg.app_toggle_hotkey.label();
+            let badge_w = hotkey_badge_logical_width(hk_label);
             let strip = RectF::new(14.0, 48.0, LOGICAL_W - 28.0, 28.0);
-            cv.round_rect(strip, 4.0, Some(surface_white), Some((border_col, 1.0)));
+            cv.round_rect(strip, 5.0, Some(surface_white), Some((border_col, 1.0)));
             let dot_col = match &toast {
                 Some((_, false)) => danger_red,
                 Some((_, true)) => ok_green,
-                None if !cfg.enabled => danger_red,
+                None if !is_vi => switch_off,
                 None => ok_green,
             };
             cv.circle(26.0, strip.cy(), 3.6, Some(dot_col), None);
             if toast.is_none() {
-                let badge_ws = RectF::new(strip.right() - 88.0, strip.y + 4.0, 82.0, 20.0);
-                cv.round_rect(badge_ws, 3.0, Some(bg_card), Some((border_col, 1.0)));
+                let badge_ws = RectF::new(strip.right() - badge_w - 6.0, strip.y + 4.0, badge_w, 20.0);
+                cv.round_rect(badge_ws, 4.0, Some(bg_card), Some((border_col, 1.0)));
             }
 
             cv.hline(14.0, LOGICAL_W - 14.0, 84.0, divider_col);
@@ -1031,23 +1089,47 @@ fn paint_flyout(hwnd: HWND) {
                     cv.round_rect(r, 4.0, Some(surface_hover), None);
                 }
             }
-            icon_convert(&mut cv, 28.0, layout.act_tcvn3.cy(), text_secondary);
-            icon_clipboard(&mut cv, 28.0, layout.act_vni_conv.cy(), text_secondary);
-            icon_macro(&mut cv, 28.0, layout.act_macros.cy(), text_secondary);
-            icon_logs(&mut cv, 28.0, layout.act_logs.cy(), text_secondary);
+            icon_convert(&mut cv, 28.0, layout.act_tcvn3.cy(), active_dark);
+            icon_clipboard(&mut cv, 28.0, layout.act_vni_conv.cy(), active_dark);
+            icon_macro(&mut cv, 28.0, layout.act_macros.cy(), active_dark);
+            icon_logs(&mut cv, 28.0, layout.act_logs.cy(), active_dark);
 
             cv.hline(14.0, LOGICAL_W - 14.0, 408.0, divider_col);
 
             // 7. Bottom 3-column dock
-            if hover == Some(HitId::DockSettings) {
-                cv.round_rect(layout.dock_settings, 4.0, Some(surface_hover), None);
-            }
-            icon_gear(&mut cv, layout.dock_settings.cx(), layout.dock_settings.y + 15.0, text_secondary);
+            cv.round_rect(
+                layout.dock_settings,
+                4.0,
+                Some(if hover == Some(HitId::DockSettings) {
+                    surface_hover
+                } else {
+                    surface_white
+                }),
+                Some((border_col, 1.0)),
+            );
+            icon_gear(
+                &mut cv,
+                layout.dock_settings.cx(),
+                layout.dock_settings.y + 15.0,
+                if hover == Some(HitId::DockSettings) { active_dark } else { text_secondary },
+            );
 
-            if hover == Some(HitId::DockDoctor) {
-                cv.round_rect(layout.dock_doctor, 4.0, Some(surface_hover), None);
-            }
-            icon_shield(&mut cv, layout.dock_doctor.cx(), layout.dock_doctor.y + 15.0, text_secondary);
+            cv.round_rect(
+                layout.dock_doctor,
+                4.0,
+                Some(if hover == Some(HitId::DockDoctor) {
+                    surface_hover
+                } else {
+                    surface_white
+                }),
+                Some((border_col, 1.0)),
+            );
+            icon_shield(
+                &mut cv,
+                layout.dock_doctor.cx(),
+                layout.dock_doctor.y + 15.0,
+                if hover == Some(HitId::DockDoctor) { active_dark } else { text_secondary },
+            );
 
             cv.round_rect(
                 layout.dock_exit,
@@ -1057,7 +1139,7 @@ fn paint_flyout(hwnd: HWND) {
                 } else {
                     danger_bg
                 }),
-                None,
+                Some((danger_border, 1.0)),
             );
             icon_power(&mut cv, layout.dock_exit.cx(), layout.dock_exit.y + 15.0, danger_red);
         }
@@ -1067,11 +1149,19 @@ fn paint_flyout(hwnd: HWND) {
         let left_f = (DT_LEFT | DT_VCENTER | DT_SINGLELINE).0;
         let right_f = (DT_RIGHT | DT_VCENTER | DT_SINGLELINE).0;
 
-        // Header text
-        draw_text(mem_dc, scale, RectF::new(14.0, 12.0, 24.0, 25.0), "U", 14.0, FW_BOLD.0 as i32, surface_white, center_f);
+        // Header text (brand PNG already contains the crisp white "U")
         draw_text(mem_dc, scale, RectF::new(46.0, 12.0, 140.0, 26.0), "UltiKey", 16.0, FW_BOLD.0 as i32, text_primary, left_f);
         draw_text(mem_dc, scale, RectF::new(200.0, 14.0, 62.0, 22.0), "v0.2", 12.0, FW_NORMAL.0 as i32, text_muted, right_f);
-        draw_text(mem_dc, scale, layout.info_btn, "i", 12.0, FW_SEMIBOLD.0 as i32, text_muted, center_f);
+        draw_text(
+            mem_dc,
+            scale,
+            layout.info_btn,
+            "i",
+            12.0,
+            FW_SEMIBOLD.0 as i32,
+            if hover == Some(HitId::InfoBtn) { active_dark } else { text_muted },
+            center_f,
+        );
 
         // Status strip text
         let strip = RectF::new(14.0, 48.0, LOGICAL_W - 28.0, 28.0);
@@ -1087,27 +1177,33 @@ fn paint_flyout(hwnd: HWND) {
                 left_f,
             );
         } else {
-            let status_txt = if cfg.enabled {
-                "Windows TSF · Sẵn sàng"
+            let is_vi = crate::hook_engine::current_ve_is_vi();
+            let hk_label = cfg.app_toggle_hotkey.label();
+            let badge_w = hotkey_badge_logical_width(hk_label);
+            let badge_x = strip.right() - badge_w - 6.0;
+            let status_txt = if is_vi {
+                "Bộ gõ · Tiếng Việt (V)"
             } else {
-                "Windows TSF · Đang tạm tắt"
+                "Bộ gõ · Tiếng Anh (E)"
             };
+            let status_w = (badge_x - 36.0 - 4.0).max(80.0);
             draw_text(
                 mem_dc,
                 scale,
-                RectF::new(36.0, strip.y, 156.0, strip.h),
+                RectF::new(36.0, strip.y, status_w, strip.h),
                 status_txt,
-                12.0,
+                11.5,
                 FW_SEMIBOLD.0 as i32,
-                if cfg.enabled { text_primary } else { danger_red },
+                if is_vi { text_primary } else { text_secondary },
                 left_f,
             );
+            let badge_font_sz = if hk_label.len() >= 14 { 10.5 } else { 11.0 };
             draw_text(
                 mem_dc,
                 scale,
-                RectF::new(strip.right() - 88.0, strip.y + 4.0, 82.0, 20.0),
-                "Win + Space",
-                11.0,
+                RectF::new(badge_x, strip.y + 4.0, badge_w, 20.0),
+                hk_label,
+                badge_font_sz,
                 FW_SEMIBOLD.0 as i32,
                 text_secondary,
                 center_f,
@@ -1248,7 +1344,7 @@ fn paint_flyout(hwnd: HWND) {
             mem_dc,
             scale,
             RectF::new(layout.dock_doctor.x, layout.dock_doctor.y + 25.0, layout.dock_doctor.w, 16.0),
-            "TSF Doctor",
+            "Kiểm tra",
             11.5,
             FW_NORMAL.0 as i32,
             text_secondary,
@@ -1265,12 +1361,104 @@ fn paint_flyout(hwnd: HWND) {
             center_f,
         );
 
-        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+        // Per-pixel smooth 5px rounded-corner mask + 1px inner border + soft drop shadow + premultiply
+        // (also repairs GDI DrawTextW zeroed alpha bytes across the entire card interior).
+        if !bits.is_null() {
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+            let cx = pad_px as f32 + card_w as f32 * 0.5;
+            let cy = pad_px as f32 + card_h as f32 * 0.5;
+            let hw = card_w as f32 * 0.5;
+            let hh = card_h as f32 * 0.5;
+            let rad = (CARD_RADIUS * scale).min(hw).min(hh);
+            let border_w = 1.0 * scale;
+            let shad_cy = cy + 2.0 * scale;
+            let shad_spread = (6.0 * scale).max(1.0);
+            let shad_max = 0.16_f32;
+
+            for py in 0..h {
+                let fy = py as f32 + 0.5;
+                let row_off = (py * w) as usize;
+                for px in 0..w {
+                    let fx = px as f32 + 0.5;
+                    let idx = row_off + px as usize;
+                    let d_card = rounded_box_sdf(fx, fy, cx, cy, hw, hh, rad);
+                    let card_cov = (0.5 - d_card).clamp(0.0, 1.0);
+
+                    if card_cov >= 0.999 && d_card <= -border_w - 0.5 {
+                        // Fast path: fully opaque interior pixel (restore alpha = 0xFF after GDI text)
+                        pixels[idx] |= 0xFF00_0000;
+                        continue;
+                    }
+
+                    let (mut r, mut g, mut b) = if card_cov > 0.001 {
+                        let dst = pixels[idx];
+                        let mut cr = ((dst >> 16) & 0xFF) as f32;
+                        let mut cg = ((dst >> 8) & 0xFF) as f32;
+                        let mut cb = (dst & 0xFF) as f32;
+                        let inner_cov = (0.5 - (d_card + border_w)).clamp(0.0, 1.0);
+                        let ring = (1.0 - inner_cov).clamp(0.0, 1.0);
+                        if ring > 0.001 {
+                            let inv = 1.0 - ring;
+                            cr = border_col.0 as f32 * ring + cr * inv;
+                            cg = border_col.1 as f32 * ring + cg * inv;
+                            cb = border_col.2 as f32 * ring + cb * inv;
+                        }
+                        (cr, cg, cb)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+
+                    let shad_a = if card_cov >= 0.999 {
+                        0.0
+                    } else {
+                        let d_shad = rounded_box_sdf(fx, fy, cx, shad_cy, hw, hh, rad);
+                        if d_shad <= 0.0 {
+                            shad_max
+                        } else {
+                            let t = (1.0 - (d_shad / shad_spread).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                            shad_max * t * t
+                        }
+                    };
+
+                    let out_a = (card_cov + shad_a * (1.0 - card_cov)).clamp(0.0, 1.0);
+                    if out_a <= 0.001 {
+                        pixels[idx] = 0;
+                    } else {
+                        r = (r * card_cov).round().clamp(0.0, 255.0);
+                        g = (g * card_cov).round().clamp(0.0, 255.0);
+                        b = (b * card_cov).round().clamp(0.0, 255.0);
+                        let pa = (out_a * 255.0).round().clamp(0.0, 255.0) as u32;
+                        pixels[idx] =
+                            (pa << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                    }
+                }
+            }
+        }
+
+        let pt_src = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: w, cy: h };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            Some(screen_dc),
+            dst_pos.as_ref().map(|p| p as *const POINT),
+            Some(&sz),
+            Some(mem_dc),
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
 
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(HGDIOBJ(dib.0));
         let _ = DeleteDC(mem_dc);
-        let _ = EndPaint(hwnd, &ps);
+        let _ = ReleaseDC(None, screen_dc);
     }
 }
 
@@ -1440,9 +1628,7 @@ fn handle_click(hwnd: HWND, id: HitId) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     } else if repaint {
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
+        render_flyout(hwnd, None);
     }
 }
 
@@ -1455,7 +1641,15 @@ unsafe extern "system" fn flyout_wndproc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            paint_flyout(hwnd);
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_APP_FLYOUT_REPAINT => {
+            render_flyout(hwnd, None);
             LRESULT(0)
         }
         WM_ACTIVATE => {
@@ -1496,8 +1690,8 @@ unsafe extern "system" fn flyout_wndproc(
             if let Ok(mut guard) = FLYOUT.lock()
                 && let Some(st) = guard.as_mut()
             {
-                let lx = raw_x / st.dpi_scale;
-                let ly = raw_y / st.dpi_scale;
+                let lx = raw_x / st.dpi_scale - SHADOW_PAD;
+                let ly = raw_y / st.dpi_scale - SHADOW_PAD;
                 let new_hover = Layout::compute().hit_test(lx, ly);
                 if new_hover != st.hover {
                     st.hover = new_hover;
@@ -1520,9 +1714,7 @@ unsafe extern "system" fn flyout_wndproc(
                 }
             }
             if need_repaint {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+                render_flyout(hwnd, None);
             }
             LRESULT(0)
         }
@@ -1538,9 +1730,7 @@ unsafe extern "system" fn flyout_wndproc(
                 }
             }
             if changed {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+                render_flyout(hwnd, None);
             }
             LRESULT(0)
         }
@@ -1554,8 +1744,10 @@ unsafe extern "system" fn flyout_wndproc(
                         .ok()
                         .and_then(|g| {
                             g.as_ref().and_then(|s| {
-                                Layout::compute()
-                                    .hit_test(pt.x as f32 / s.dpi_scale, pt.y as f32 / s.dpi_scale)
+                                Layout::compute().hit_test(
+                                    pt.x as f32 / s.dpi_scale - SHADOW_PAD,
+                                    pt.y as f32 / s.dpi_scale - SHADOW_PAD,
+                                )
                             })
                         })
                         .is_some()
@@ -1575,8 +1767,12 @@ unsafe extern "system" fn flyout_wndproc(
             let raw_x = (lparam.0 & 0xFFFF) as i16 as f32;
             let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let hit = FLYOUT.lock().ok().and_then(|g| {
-                g.as_ref()
-                    .and_then(|st| Layout::compute().hit_test(raw_x / st.dpi_scale, raw_y / st.dpi_scale))
+                g.as_ref().and_then(|st| {
+                    Layout::compute().hit_test(
+                        raw_x / st.dpi_scale - SHADOW_PAD,
+                        raw_y / st.dpi_scale - SHADOW_PAD,
+                    )
+                })
             });
             if let Some(id) = hit {
                 handle_click(hwnd, id);
@@ -1584,5 +1780,19 @@ unsafe extern "system" fn flyout_wndproc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_badge_width_fits_longest_shortcut_without_clipping() {
+        assert_eq!(hotkey_badge_logical_width("Alt + Z"), 66.0);
+        assert_eq!(hotkey_badge_logical_width("Win + Space"), 88.0);
+        assert_eq!(hotkey_badge_logical_width("Ctrl + Shift"), 88.0);
+        assert_eq!(hotkey_badge_logical_width("Ctrl + Alt + Z"), 104.0);
+        assert_eq!(hotkey_badge_logical_width("Ctrl + Shift + Z"), 104.0);
     }
 }

@@ -4,7 +4,9 @@
 mod autostart;
 mod clipboard;
 mod file_dialog;
+mod hook_engine;
 mod icons;
+mod osd;
 mod snip;
 mod tabs;
 mod tray;
@@ -28,10 +30,11 @@ use tray::{
     set_gui_needs_initial_center, spawn_tray,
 };
 use ui_kit::{
-    ActionIcon, ButtonTone, NavIcon, Palette, app_preset_chip, apply_visuals, card_divider,
-    custom_white_titlebar, draw_brand_badge, icon_action_button, keycap_badge, nav_item,
-    primary_button, section_card, segmented_control, setting_row, status_dot, toggle_switch,
-    vector_arrow_right,
+    ActionIcon, ButtonTone, NavIcon, Palette, SectionIcon, app_preset_chip, app_preset_chip_width,
+    apply_visuals, card_divider, custom_white_titlebar, draw_brand_badge, icon_action_button,
+    icon_action_button_width, keycap_badge, keycap_badge_width, nav_item, page_header,
+    primary_button, section_card, section_card_icon, segmented_control_width, setting_row,
+    split_row, status_dot, toggle_switch, vector_arrow_right,
 };
 use ultikey_core::app_memory::{
     clear_app_states, default_app_states_path, load_app_states, remove_app_state, set_app_state,
@@ -40,7 +43,7 @@ use ultikey_core::config::{AppConfig, AppToggleHotkey, MacroContext, preview_mac
 use ultikey_core::converter::{
     LegacyEncoding, auto_legacy_to_unicode, convert_rtf_to_unicode, decode_cp1252_bytes,
     invert_case, nfd_to_nfc, strip_vietnamese_diacritics, tcvn3_to_unicode, to_title_case,
-    unicode_to_tcvn3, unicode_to_vni_windows, viqr_to_unicode, vni_windows_to_unicode,
+    unicode_to_tcvn3, unicode_to_vni_windows, vni_windows_to_unicode,
 };
 use ultikey_core::diagnostics::{CheckStatus, HealthCheck, run_tsf_doctor};
 use ultikey_core::logger::{
@@ -53,29 +56,29 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
-    DWMNCRP_ENABLED, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
-    DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMNCRP_DISABLED, DWMNCRP_ENABLED, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
+    DWMWA_CAPTION_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
     DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GWL_STYLE, GetCursorPos, GetWindowLongPtrW,
-    GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_SETICON, WS_CAPTION,
-    WS_SYSMENU,
+    GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, PostMessageW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    WM_SETICON, WS_CAPTION, WS_SYSMENU,
 };
-use windows_core::{PCSTR, PCWSTR};
+use windows_core::PCWSTR;
 
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\UltiKeyModernControlPanelMutex";
-const MAIN_WINDOW_W: f32 = 960.0;
-const MAIN_WINDOW_H: f32 = 580.0;
+const MAIN_WINDOW_W: f32 = 1064.0;
+const MAIN_WINDOW_H: f32 = 680.0;
+const WINDOW_CORNER_RADIUS: u8 = 5;
 
 const PRESET_DEV_APPS: &[(&str, &str)] = &[
     ("VS Code", "code.exe"),
@@ -103,7 +106,7 @@ const PRESET_GAME_APPS: &[(&str, &str)] = &[
     ("PUBG", "tslgame.exe"),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NavTab {
     General,
     Macros,
@@ -129,6 +132,8 @@ struct UltiKeyApp {
     tray_cfg_dirty: Arc<AtomicBool>,
     cfg: AppConfig,
     autostart_on: bool,
+    admin_autostart_on: bool,
+    is_elevated: bool,
     active_tab: NavTab,
     // Macro tab inputs
     new_macro_key: String,
@@ -152,6 +157,8 @@ struct UltiKeyApp {
     doctor_checks: Vec<HealthCheck>,
     // Non-blocking worker-thread file picker (prevents modal Win32 loop re-entrancy inside eframe::update)
     dialog_rx: Option<mpsc::Receiver<(FileDialogAction, Option<PathBuf>)>>,
+    // Non-blocking screen snip outcome channel (for in-GUI "Chụp màn hình ngay" button)
+    snip_rx: Option<mpsc::Receiver<snip::SnipOutcome>>,
     // Non-blocking GitHub Releases update checker
     update_repo_input: String,
     update_rx: Option<mpsc::Receiver<Result<ReleaseInfo, String>>>,
@@ -172,6 +179,10 @@ struct UltiKeyApp {
     start_minimized: bool,
     gui_hwnd: Option<HWND>,
     titlebar_styled: bool,
+    dwm_native_acrylic: bool,
+    icon_tex_dpi_key: u32,
+    app_icon_title_tex: Option<egui::TextureHandle>,
+    app_icon_brand_tex: Option<egui::TextureHandle>,
 }
 
 impl UltiKeyApp {
@@ -180,13 +191,7 @@ impl UltiKeyApp {
         load_windows_vietnamese_fonts(&cc.egui_ctx);
 
         let cfg_path = AppConfig::default_path();
-        let mut cfg = AppConfig::load_or_default(&cfg_path);
-        // Ensure TSF profile is always active when Windows is switched to VIE (UltiKey);
-        // ENG <-> VIE switching is owned cleanly by Windows Win+Space.
-        if !cfg.enabled {
-            cfg.enabled = true;
-            let _ = cfg.save(&cfg_path);
-        }
+        let cfg = AppConfig::load_or_default(&cfg_path);
         let cfg_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
         let app_states_path = default_app_states_path();
         let app_states_mtime = fs::metadata(&app_states_path)
@@ -197,6 +202,8 @@ impl UltiKeyApp {
         let tray_cfg_dirty = Arc::new(AtomicBool::new(false));
         let force_quit = Arc::new(AtomicBool::new(false));
         let autostart_on = autostart::is_autostart_enabled();
+        let admin_autostart_on = autostart::is_admin_autostart_enabled();
+        let is_elevated = autostart::is_current_process_elevated();
 
         let (tray, tray_rx) = spawn_tray(
             shared_cfg.clone(),
@@ -217,6 +224,8 @@ impl UltiKeyApp {
             tray_cfg_dirty,
             cfg,
             autostart_on,
+            admin_autostart_on,
+            is_elevated,
             active_tab: NavTab::General,
             new_macro_key: String::new(),
             new_macro_val: String::new(),
@@ -236,6 +245,7 @@ impl UltiKeyApp {
                 .unwrap_or_else(|_| r"C:\ProgramData\UltiKey\ultikey-backup.json".to_string()),
             doctor_checks: Vec::new(),
             dialog_rx: None,
+            snip_rx: None,
             update_repo_input,
             update_rx: None,
             update_checking: false,
@@ -243,7 +253,7 @@ impl UltiKeyApp {
             log_lines,
             log_only_errors: false,
             last_log_refresh: Instant::now(),
-            status_msg: "Sẵn sàng · Windows TSF đang hoạt động".to_string(),
+            status_msg: "Sẵn sàng · Bộ gõ độc lập đang hoạt động".to_string(),
             status_ok: true,
             tray,
             tray_rx,
@@ -252,6 +262,10 @@ impl UltiKeyApp {
             start_minimized,
             gui_hwnd: None,
             titlebar_styled: false,
+            dwm_native_acrylic: false,
+            icon_tex_dpi_key: 0,
+            app_icon_title_tex: None,
+            app_icon_brand_tex: None,
         }
     }
 
@@ -559,7 +573,7 @@ impl UltiKeyApp {
         // Brand header
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            draw_brand_badge(ui, p, 36.0);
+            draw_brand_badge(ui, p, 36.0, self.app_icon_brand_tex.as_ref());
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.label(
@@ -569,7 +583,7 @@ impl UltiKeyApp {
                         .color(p.text_primary),
                 );
                 ui.label(
-                    RichText::new("v0.2 · TSF Native")
+                    RichText::new("v0.2 · Standalone")
                         .size(11.0)
                         .color(p.text_muted),
                 );
@@ -578,14 +592,16 @@ impl UltiKeyApp {
 
         ui.add_space(14.0);
 
-        // Clean read-only Windows TSF status pill (no conflicting V/E language toggle)
+        // Live V/E status pill (click directly or use toggle hotkey / tray icon — no Windows ENG/VIE switcher)
         let m = match self.cfg.method {
             InputMethod::Telex => "Telex",
             InputMethod::SimpleTelex => "Simple Telex",
             InputMethod::Vni => "VNI",
         };
-        egui::Frame::new()
-            .fill(egui::Color32::from_rgba_premultiplied(104, 104, 104, 104))
+        let is_vi = self.tray.is_vietnamese();
+        let hotkey_lbl = self.cfg.app_toggle_hotkey.label();
+        let pill = egui::Frame::new()
+            .fill(p.bg_card)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(CornerRadius::same(5))
             .shadow(egui::Shadow {
@@ -598,11 +614,11 @@ impl UltiKeyApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    status_dot(ui, if self.cfg.enabled { p.ok_green } else { p.warn_amber });
-                    let status_label = if self.cfg.enabled {
-                        format!("TSF · {m}")
+                    status_dot(ui, if is_vi { p.accent } else { p.switch_off });
+                    let status_label = if is_vi {
+                        format!("Tiếng Việt · {m}")
                     } else {
-                        "TSF · Tạm tắt".to_string()
+                        "Tiếng Anh (E)".to_string()
                     };
                     ui.label(
                         RichText::new(status_label)
@@ -612,11 +628,21 @@ impl UltiKeyApp {
                     );
                 });
                 ui.label(
-                    RichText::new("Đổi Anh / Việt: Win + Space")
+                    RichText::new(format!("Đổi V / E: {hotkey_lbl} · Tray"))
                         .size(11.0)
                         .color(p.text_secondary),
                 );
             });
+        if pill.response.interact(egui::Sense::click()).clicked() {
+            self.tray.set_vietnamese(!is_vi);
+            self.cfg.enabled = !is_vi;
+            self.status_msg = if !is_vi {
+                "Đã bật gõ tiếng Việt".to_string()
+            } else {
+                "Đã chuyển sang tiếng Anh".to_string()
+            };
+            self.status_ok = true;
+        }
 
         ui.add_space(16.0);
         ui.label(
@@ -687,23 +713,34 @@ impl UltiKeyApp {
             self.refresh_logs();
         }
 
-        // Bottom sidebar actions
+        // Bottom sidebar actions (equal 50/50 split filling full sidebar width)
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(6.0);
+            let gap = 8.0;
+            let btn_w = ((ui.available_width() - gap) * 0.5).floor().max(64.0);
             ui.horizontal(|ui| {
-                if icon_action_button(
+                ui.spacing_mut().item_spacing.x = gap;
+                if icon_action_button_width(
                     ui,
                     p,
                     Some(ActionIcon::HideTray),
                     "Ẩn",
                     ButtonTone::Secondary,
+                    Some(btn_w),
                 )
                 .clicked()
                 {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 }
-                if icon_action_button(ui, p, Some(ActionIcon::Power), "Thoát", ButtonTone::Danger)
-                    .clicked()
+                if icon_action_button_width(
+                    ui,
+                    p,
+                    Some(ActionIcon::Power),
+                    "Thoát",
+                    ButtonTone::Danger,
+                    Some(btn_w),
+                )
+                .clicked()
                 {
                     self.force_quit.store(true, Ordering::SeqCst);
                     self.tray.shutdown();
@@ -729,7 +766,7 @@ impl eframe::App for UltiKeyApp {
         }
         if let Some(hwnd) = self.gui_hwnd {
             if !self.titlebar_styled {
-                apply_white_light_titlebar(hwnd);
+                self.dwm_native_acrylic = apply_white_light_titlebar(hwnd);
                 self.titlebar_styled = true;
                 ctx.request_repaint_after(Duration::from_millis(60));
             } else {
@@ -738,7 +775,7 @@ impl eframe::App for UltiKeyApp {
                 let strip_mask = WS_CAPTION.0 | WS_SYSMENU.0;
                 let cur_style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
                 if (cur_style & strip_mask) != 0 {
-                    apply_white_light_titlebar(hwnd);
+                    self.dwm_native_acrylic = apply_white_light_titlebar(hwnd);
                 }
             }
         }
@@ -758,6 +795,40 @@ impl eframe::App for UltiKeyApp {
         self.poll_external_config();
         self.drain_tray_events(ctx);
         self.poll_file_dialog();
+        if let Some(rx) = &self.snip_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    match outcome {
+                        snip::SnipOutcome::Copied { width, height } => {
+                            self.status_msg = format!(
+                                "Đã chụp màn hình ({width}×{height}) vào Clipboard — nhấn Ctrl+V để dán"
+                            );
+                            self.status_ok = true;
+                        }
+                        snip::SnipOutcome::SavedAndCopied {
+                            width,
+                            height,
+                            path,
+                        } => {
+                            self.status_msg = format!(
+                                "Đã chụp ({width}×{height}) và lưu tại {path}"
+                            );
+                            self.status_ok = true;
+                        }
+                        snip::SnipOutcome::Failed(msg) => {
+                            self.status_msg = format!("Lỗi chụp màn hình: {msg}");
+                            self.status_ok = false;
+                        }
+                        snip::SnipOutcome::Cancelled => {}
+                    }
+                    self.snip_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.snip_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         match self.update_rx.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(res)) => {
                 self.update_checking = false;
@@ -788,25 +859,97 @@ impl eframe::App for UltiKeyApp {
             _ => {}
         }
 
-        let p = Palette::light();
+        let ppp = ctx.pixels_per_point();
+        let dpi_key = (ppp * 100.0).round() as u32;
+        if self.icon_tex_dpi_key != dpi_key {
+            self.icon_tex_dpi_key = dpi_key;
+            let title_px = (18.0 * ppp).round().max(16.0) as u32;
+            let brand_px = (36.0 * ppp).round().max(24.0) as u32;
+            self.app_icon_title_tex =
+                icons::load_app_icon_texture_sized(ctx, "ultikey_app_icon_title", title_px);
+            self.app_icon_brand_tex =
+                icons::load_app_icon_texture_sized(ctx, "ultikey_app_icon_brand", brand_px);
+        }
+
+        let p = if self.dwm_native_acrylic {
+            Palette::light()
+        } else {
+            Palette::light_opaque()
+        };
         apply_visuals(ctx, &p);
 
-        // Custom frosted-glass Light title bar (works identically on Windows 10 & Windows 11,
+        let screen_rect = ctx.screen_rect();
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let corner_r = if is_maximized { 0 } else { WINDOW_CORNER_RADIUS };
+
+        // Unified 5px rounded window backdrop + exact sidebar/footer fills painted FIRST in LayerId::background()
+        // strictly bounded to `screen_rect` so no egui panel overflow can ever push SW/SE corners past the clip rect.
+        const SIDEBAR_W: f32 = 214.0;
+        const TITLEBAR_H: f32 = 34.0;
+        const FOOTER_H: f32 = 32.0;
+        let bg_painter = ctx.layer_painter(egui::LayerId::background());
+        bg_painter.rect_filled(screen_rect, CornerRadius::same(corner_r), p.bg_canvas);
+        let sidebar_bg_rect = egui::Rect::from_min_max(
+            egui::pos2(screen_rect.left(), screen_rect.top() + TITLEBAR_H),
+            egui::pos2(screen_rect.left() + SIDEBAR_W, screen_rect.bottom()),
+        );
+        bg_painter.rect_filled(
+            sidebar_bg_rect,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: corner_r,
+                se: 0,
+            },
+            p.bg_sidebar,
+        );
+        let footer_bg_rect = egui::Rect::from_min_max(
+            egui::pos2(screen_rect.left() + SIDEBAR_W, screen_rect.bottom() - FOOTER_H),
+            screen_rect.max,
+        );
+        bg_painter.rect_filled(
+            footer_bg_rect,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 0,
+                se: corner_r,
+            },
+            p.bg_footer,
+        );
+
+        // Outer 1px rounded border (drawn before titlebar so hovered red Close [×] sits cleanly on top)
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("ultikey_outer_border"),
+        ))
+        .rect_stroke(
+            screen_rect,
+            CornerRadius::same(corner_r),
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+
+        // Custom Light title bar (works identically on Windows 10 & Windows 11,
         // completely immune to Windows Accent Color / Dark Mode title bar override).
         egui::TopBottomPanel::top("ultikey_custom_titlebar")
             .exact_height(34.0)
             .show_separator_line(false)
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                if custom_white_titlebar(ui, ctx, &p, GUI_WINDOW_TITLE) {
+                if custom_white_titlebar(
+                    ui,
+                    ctx,
+                    &p,
+                    GUI_WINDOW_TITLE,
+                    self.app_icon_title_tex.as_ref(),
+                ) {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 }
             });
 
-        // Subtle outer 1px window border + edge resize handles for borderless window
+        // Edge resize handles for borderless window
         // (disabled when maximized and excluded over the top-right caption buttons so Close [x] always wins).
-        let screen_rect = ctx.screen_rect();
-        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         if !is_maximized
             && let Some(pos) = ctx.input(|i| i.pointer.hover_pos())
         {
@@ -814,8 +957,14 @@ impl eframe::App for UltiKeyApp {
                 pos.y <= screen_rect.top() + 34.0 && pos.x >= screen_rect.right() - 138.0;
             if !over_caption_buttons {
                 let edge = 5.0;
+                let right_edge =
+                    if pos.y > screen_rect.top() + TITLEBAR_H && pos.y < screen_rect.bottom() - FOOTER_H {
+                        3.0
+                    } else {
+                        edge
+                    };
                 let on_l = pos.x <= screen_rect.left() + edge;
-                let on_r = pos.x >= screen_rect.right() - edge;
+                let on_r = pos.x >= screen_rect.right() - right_edge;
                 let on_t = pos.y <= screen_rect.top() + edge;
                 let on_b = pos.y >= screen_rect.bottom() - edge;
                 let dir = match (on_l, on_r, on_t, on_b) {
@@ -861,40 +1010,23 @@ impl eframe::App for UltiKeyApp {
                 }
             }
         }
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("ultikey_outer_border"),
-        ))
-        .rect_stroke(
-            screen_rect,
-            0.0,
-            Stroke::new(1.0_f32, p.border),
-            egui::StrokeKind::Inside,
-        );
 
-        // Left navigation sidebar (single 1px right separator line; no 4-sided frame stroke doubling outer/titlebar border)
+        // Left navigation sidebar (transparent Frame — rounded SW backdrop painted strictly inside screen_rect above)
         egui::SidePanel::left("ultikey_sidebar")
-            .exact_width(196.0)
+            .exact_width(SIDEBAR_W)
             .resizable(false)
             .show_separator_line(true)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_sidebar)
-                    .inner_margin(Margin::symmetric(12, 10)),
-            )
+            .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(12, 10)))
             .show(ctx, |ui| {
+                ui.set_max_width(SIDEBAR_W - 24.0);
                 self.render_sidebar(ui, ctx, &p);
             });
 
-        // Slim status footer bar (single 1px top separator line; no 4-sided frame stroke doubling outer/sidebar border)
+        // Slim status footer bar (transparent Frame — rounded SE backdrop painted strictly inside screen_rect above)
         egui::TopBottomPanel::bottom("ultikey_footer")
-            .exact_height(32.0)
+            .exact_height(FOOTER_H)
             .show_separator_line(true)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_footer)
-                    .inner_margin(Margin::symmetric(16, 6)),
-            )
+            .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(16, 4)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let dot_col = if self.status_ok { p.ok_green } else { p.vi_red };
@@ -908,7 +1040,7 @@ impl eframe::App for UltiKeyApp {
                         if icon_action_button(
                             ui,
                             &p,
-                            Some(ActionIcon::External),
+                            Some(ActionIcon::File),
                             "config.json",
                             ButtonTone::Subtle,
                         )
@@ -923,25 +1055,28 @@ impl eframe::App for UltiKeyApp {
                 });
             });
 
-        // Main content workspace
+        // Main content workspace (zero outer margin so the vertical scrollbar sits flush
+        // against the right window edge instead of floating over content cards; page padding
+        // lives inside the ScrollArea).
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_canvas)
-                    .inner_margin(Margin::symmetric(24, 18)),
-            )
+            .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 ScrollArea::vertical()
+                    .id_salt(("central_scroll", self.active_tab))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        match self.active_tab {
-                            NavTab::General => self.render_general_tab(ui, &p),
-                            NavTab::Macros => self.render_macros_tab(ui, &p),
-                            NavTab::SmartApps => self.render_smart_apps_tab(ui, &p),
-                            NavTab::Tools => self.render_tools_tab(ui, &p),
-                            NavTab::Logs => self.render_logs_tab(ui, &p),
-                        }
-                        ui.add_space(12.0);
+                        egui::Frame::NONE
+                            .inner_margin(Margin::symmetric(24, 18))
+                            .show(ui, |ui| {
+                                match self.active_tab {
+                                    NavTab::General => self.render_general_tab(ui, &p),
+                                    NavTab::Macros => self.render_macros_tab(ui, &p),
+                                    NavTab::SmartApps => self.render_smart_apps_tab(ui, &p),
+                                    NavTab::Tools => self.render_tools_tab(ui, &p),
+                                    NavTab::Logs => self.render_logs_tab(ui, &p),
+                                }
+                                ui.add_space(12.0);
+                            });
                     });
             });
     }
@@ -989,60 +1124,20 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut std::ffi::c_void,
-    cb_data: usize,
-}
-
-/// Enable native Windows 10 real-time DWM Gaussian backdrop blur (`ACCENT_ENABLE_BLURBEHIND`)
-/// via `user32.dll!SetWindowCompositionAttribute` (zero drag lag on Windows 10 1803–22H2).
-fn enable_win10_blur_behind(hwnd: HWND) -> bool {
-    type SetWcaFn =
-        unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
-    let user32_w = to_wide_null("user32.dll");
-    unsafe {
-        let Ok(hmod) = GetModuleHandleW(PCWSTR(user32_w.as_ptr())) else {
-            return false;
-        };
-        let Some(proc) = GetProcAddress(hmod, PCSTR(c"SetWindowCompositionAttribute".as_ptr().cast()))
-        else {
-            return false;
-        };
-        let set_wca: SetWcaFn = std::mem::transmute(proc);
-        let mut accent = AccentPolicy {
-            accent_state: 3, // ACCENT_ENABLE_BLURBEHIND (real DWM Gaussian blur, zero Win10 drag stutter)
-            accent_flags: 0,
-            gradient_color: 0,
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttribData {
-            attrib: 19, // WCA_ACCENT_POLICY
-            pv_data: (&mut accent as *mut AccentPolicy).cast(),
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        set_wca(hwnd, &mut data) != 0
-    }
-}
-
-/// Lock Light chrome, enable real-time frosted backdrop blur (Win11 Acrylic / Win10 BlurBehind),
-/// and enable native outer DWM + class drop shadow on our borderless window.
-fn apply_white_light_titlebar(hwnd: HWND) {
+/// Configure window chrome & smooth anti-aliased 5px rounded corners:
+/// - Windows 11 22H2+: native Acrylic backdrop (`DWMSBT_TRANSIENTWINDOW`) + smooth DWM corner rounding (`DWMWCP_ROUNDSMALL`).
+/// - Windows 10: keeps winit's per-pixel alpha transparent OpenGL surface (zero 1-bit `SetWindowRgn` jaggies,
+///   zero square `ACCENT_ENABLE_BLURBEHIND` corner bleed, `DWMNCRP_DISABLED` to prevent square DWM shadow).
+///
+/// Returns `true` when Windows 11 native Acrylic + DWM rounding is active.
+fn apply_white_light_titlebar(hwnd: HWND) -> bool {
     let dark_mode: i32 = 0;
     let caption_white = COLORREF(0x00FF_FFFF); // RGB(255, 255, 255)
     let text_slate = COLORREF(0x002A_170F); // RGB(15, 23, 42)
     let border_hairline = COLORREF(0x00F0_E8E2); // RGB(226, 232, 240)
-    let nc_policy: u32 = DWMNCRP_ENABLED.0 as u32;
-    let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+    let nc_enabled: u32 = DWMNCRP_ENABLED.0 as u32;
+    let nc_disabled: u32 = DWMNCRP_DISABLED.0 as u32;
+    let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUNDSMALL;
     let backdrop_acrylic: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW;
     let sheet_of_glass = MARGINS {
         cxLeftWidth: -1,
@@ -1050,9 +1145,9 @@ fn apply_white_light_titlebar(hwnd: HWND) {
         cyTopHeight: -1,
         cyBottomHeight: -1,
     };
-    unsafe {
+    let win11_acrylic = unsafe {
         // Strip WS_CAPTION | WS_SYSMENU (kept by winit for WM_NCCALCSIZE frameless mode) so DWM
-        // never paints ghost native white `— □ ×` caption buttons behind our translucent titlebar.
+        // never paints ghost native white `— □ ×` caption buttons behind our custom titlebar.
         let strip_mask = WS_CAPTION.0 | WS_SYSMENU.0;
         let win_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         if (win_style as u32 & strip_mask) != 0 {
@@ -1069,62 +1164,71 @@ fn apply_white_light_titlebar(hwnd: HWND) {
         }
         let _ = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            (&nc_policy as *const u32).cast(),
-            std::mem::size_of_val(&nc_policy) as u32,
-        );
-        // Clear winit's empty-region DwmEnableBlurBehindWindow(TRUE) so DWM applies real full-window blur
-        let clear_bb = DWM_BLURBEHIND {
-            dwFlags: DWM_BB_ENABLE,
-            fEnable: false.into(),
-            ..Default::default()
-        };
-        let _ = DwmEnableBlurBehindWindow(hwnd, &clear_bb);
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &sheet_of_glass);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark_mode as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
         );
-        let _ = DwmSetWindowAttribute(
+        let dwm_round_ok = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
             std::mem::size_of_val(&corner_pref) as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&caption_white as *const COLORREF).cast(),
-            std::mem::size_of::<COLORREF>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_TEXT_COLOR,
-            (&text_slate as *const COLORREF).cast(),
-            std::mem::size_of::<COLORREF>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&border_hairline as *const COLORREF).cast(),
-            std::mem::size_of::<COLORREF>() as u32,
-        );
-
-        // Windows 11 22H2+ native Acrylic backdrop; fall back to Windows 10 DWM BlurBehind
-        let win11_backdrop_ok = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            (&backdrop_acrylic as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
-            std::mem::size_of_val(&backdrop_acrylic) as u32,
         )
         .is_ok();
-        if !win11_backdrop_ok {
-            let _ = enable_win10_blur_behind(hwnd);
+        let win11_backdrop_ok = dwm_round_ok
+            && DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&backdrop_acrylic as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+                std::mem::size_of_val(&backdrop_acrylic) as u32,
+            )
+            .is_ok();
+
+        if win11_backdrop_ok {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                (&nc_enabled as *const u32).cast(),
+                std::mem::size_of_val(&nc_enabled) as u32,
+            );
+            let clear_bb = DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE,
+                fEnable: false.into(),
+                ..Default::default()
+            };
+            let _ = DwmEnableBlurBehindWindow(hwnd, &clear_bb);
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &sheet_of_glass);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                (&caption_white as *const COLORREF).cast(),
+                std::mem::size_of::<COLORREF>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                (&text_slate as *const COLORREF).cast(),
+                std::mem::size_of::<COLORREF>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border_hairline as *const COLORREF).cast(),
+                std::mem::size_of::<COLORREF>() as u32,
+            );
+        } else {
+            // Windows 10: disable DWM non-client frame/shadow so winit's transparent per-pixel
+            // alpha swapchain renders 100% smooth GPU anti-aliased 5px corners with zero jaggies.
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                (&nc_disabled as *const u32).cast(),
+                std::mem::size_of_val(&nc_disabled) as u32,
+            );
         }
-    }
-    // Bind the embedded multi-res PE #1 "U" icon asynchronously via PostMessageW
+        win11_backdrop_ok
+    };
+    // Bind the embedded multi-res PE #1 app icon asynchronously via PostMessageW
     // (avoids synchronous SendMessageW re-entry into winit's WndProc during eframe::update).
     if let Some(hicon_sm) = icons::load_embedded_icon(true) {
         unsafe {
@@ -1146,6 +1250,7 @@ fn apply_white_light_titlebar(hwnd: HWND) {
             );
         }
     }
+    win11_acrylic
 }
 
 /// Compute the centered logical top-left position for a window of size `(logical_w, logical_h)`

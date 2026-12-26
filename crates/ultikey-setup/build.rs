@@ -27,8 +27,6 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", manifest_path.display());
     println!("cargo:rerun-if-changed={}", ico_path.display());
-    println!("cargo:rerun-if-changed=payload/ultikey_tsf.dll");
-    println!("cargo:rerun-if-changed=payload/ultikey_tsf_x86.dll");
     println!("cargo:rerun-if-changed=payload/UltiKey.exe");
     println!("cargo:rerun-if-changed=payload/ultikey-ctl.exe");
 

@@ -57,9 +57,7 @@ const STARTUP_APPROVED_RUN_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const ARP_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\UltiKey";
 
-// Embedded release payloads staged by scripts/build-setup.ps1 (Dual-Arch x64 + x86 WoW64 TSF)
-const PAYLOAD_TSF_DLL_X64: &[u8] = include_bytes!("../payload/ultikey_tsf.dll");
-const PAYLOAD_TSF_DLL_X86: &[u8] = include_bytes!("../payload/ultikey_tsf_x86.dll");
+// Embedded release payloads staged by scripts/build-setup.ps1 (Standalone Hook Engine, zero TSF DLL)
 const PAYLOAD_GUI_EXE: &[u8] = include_bytes!("../payload/UltiKey.exe");
 const PAYLOAD_CTL_EXE: &[u8] = include_bytes!("../payload/ultikey-ctl.exe");
 
@@ -175,14 +173,15 @@ fn purge_vie_us_layout() {
             let _ = RegCloseKey(hsubs);
         }
 
-        // 3. Unload live `0x0409042A` ("VIE US") HKL from the running desktop session
+        // 3. Unload any live Vietnamese HKL (`0x0409042A` "VIE US" or `0x042A042A` "Vietnamese keyboard")
+        //    from the running desktop session so no ghost `VIE` slot lingers in the taskbar switcher.
         let count = GetKeyboardLayoutList(None);
         if count > 0 {
             let mut hkls = vec![HKL::default(); count as usize];
             let got = GetKeyboardLayoutList(Some(&mut hkls));
             for &hkl in &hkls[..(got.max(0) as usize).min(hkls.len())] {
                 let raw = (hkl.0 as usize) & 0xFFFF_FFFF;
-                if raw == 0x0409_042A {
+                if (raw & 0xFFFF) == 0x042A {
                     let _ = UnloadKeyboardLayout(hkl);
                 }
             }
@@ -190,49 +189,29 @@ fn purge_vie_us_layout() {
     }
 }
 
-/// Sync Windows 10/11 `Win + Space` switcher using the official `Set-WinUserLanguageList` API
-/// (same mechanism as Windows Settings -> Language), then evict any leftover `0x0409042A` ("VIE US") HKL:
-/// - On install: keeps existing non-Vietnamese languages (e.g. `en-US` -> `ENG`) and configures
-///   `vi-VN` with ONLY UltiKey TIP (`VIE`), eliminating any duplicate `VIE US` layout.
-/// - On uninstall: removes UltiKey TIP cleanly from `vi*` and updates the switcher immediately.
-fn sync_windows_input_profiles(install: bool) {
-    let script = if install {
-        format!(
-            "$ErrorActionPreference='SilentlyContinue'; \
-             $tip='{ULTIKEY_TIP_SPEC}'; \
-             $list = Get-WinUserLanguageList; \
-             if (-not $list -or $list.Count -eq 0) {{ $list = New-WinUserLanguageList -Language 'en-US' }}; \
+/// Remove any legacy UltiKey TSF profile (`vi-VN` / `042A`) from Windows `Win + Space`
+/// and unload any stale `0x042A` Vietnamese keyboard layout from the active session.
+fn purge_legacy_windows_input_profiles() {
+    let script = format!(
+        "$ErrorActionPreference='SilentlyContinue'; \
+         $tip='{ULTIKEY_TIP_SPEC}'; \
+         $list = Get-WinUserLanguageList; \
+         if ($list) {{ \
              $kept = New-Object 'System.Collections.Generic.List[Microsoft.InternationalSettings.Commands.WinUserLanguage]'; \
-             foreach ($item in $list) {{ if ($item.LanguageTag -notmatch '^vi(-|$)') {{ $kept.Add($item) }} }}; \
-             $vi = (New-WinUserLanguageList -Language 'vi-VN')[0]; \
-             $vi.InputMethodTips.Clear(); \
-             $vi.InputMethodTips.Add($tip); \
-             $kept.Add($vi); \
-             Set-WinUserLanguageList $kept -Force"
-        )
-    } else {
-        format!(
-            "$ErrorActionPreference='SilentlyContinue'; \
-             $tip='{ULTIKEY_TIP_SPEC}'; \
-             $list = Get-WinUserLanguageList; \
-             if ($list) {{ \
-                 $kept = New-Object 'System.Collections.Generic.List[Microsoft.InternationalSettings.Commands.WinUserLanguage]'; \
-                 foreach ($item in $list) {{ \
-                     $rem = @($item.InputMethodTips | Where-Object {{ $_ -and -not $_.Equals($tip, 'OrdinalIgnoreCase') }}); \
-                     $item.InputMethodTips.Clear(); \
-                     foreach ($r in $rem) {{ $item.InputMethodTips.Add($r) }}; \
-                     if ($item.InputMethodTips.Count -gt 0) {{ $kept.Add($item) }} \
-                 }}; \
-                 if ($kept.Count -eq 0) {{ $kept = New-WinUserLanguageList -Language 'en-US' }}; \
-                 Set-WinUserLanguageList $kept -Force \
-             }}"
-        )
-    };
+             foreach ($item in $list) {{ \
+                 $rem = @($item.InputMethodTips | Where-Object {{ $_ -and -not $_.Equals($tip, 'OrdinalIgnoreCase') }}); \
+                 $item.InputMethodTips.Clear(); \
+                 foreach ($r in $rem) {{ $item.InputMethodTips.Add($r) }}; \
+                 if ($item.InputMethodTips.Count -gt 0) {{ $kept.Add($item) }} \
+             }}; \
+             if ($kept.Count -eq 0) {{ $kept = New-WinUserLanguageList -Language 'en-US' }}; \
+             Set-WinUserLanguageList $kept -Force \
+         }}"
+    );
     let _ = run_hidden(
         POWERSHELL_EXE,
         &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script],
     );
-    // Run AFTER Set-WinUserLanguageList so any stale `0000042a` / `0x0409042A` ("VIE US") is evicted last.
     purge_vie_us_layout();
 }
 
@@ -361,7 +340,7 @@ fn register_arp_uninstall(install_dir: &Path, gui_path: &Path, setup_copy_path: 
     if res.is_err() {
         return;
     }
-    set_reg_sz(hkey, "DisplayName", "UltiKey — Bộ gõ tiếng Việt (Windows TSF)");
+    set_reg_sz(hkey, "DisplayName", "UltiKey — Bộ gõ tiếng Việt");
     set_reg_sz(hkey, "DisplayVersion", env!("CARGO_PKG_VERSION"));
     set_reg_sz(hkey, "Publisher", "UltiKey");
     set_reg_sz(hkey, "DisplayIcon", &format!("{},0", gui_path.display()));
@@ -390,6 +369,7 @@ fn unregister_arp_uninstall() {
 /// Ensure Windows native language toggle hotkey is configured to `1` (Left Alt + Shift)
 /// under `HKCU\Keyboard Layout\Toggle` (preserving an existing `"1"` or `"2"` preference)
 /// so the taskbar tray icon can switch languages silently without `Win+Space`.
+#[allow(dead_code)]
 fn ensure_silent_language_hotkey() {
     use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
     use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
@@ -729,6 +709,7 @@ fn current_session_id() -> Option<u32> {
     }
 }
 
+#[allow(dead_code)]
 fn restart_windows_explorer() {
     let old_shell_pid = current_shell_pid();
     let saved_tok = duplicate_shell_primary_token();
@@ -779,24 +760,44 @@ pub fn perform_install(
     on_progress(10, "Đang dừng tiến trình UltiKey cũ...");
     stop_running_gui();
 
-    on_progress(25, "Đang giải nén file vào C:\\Program Files\\UltiKey...");
     let install_dir = PathBuf::from(INSTALL_DIR);
     fs::create_dir_all(&install_dir)
         .map_err(|e| format!("Không tạo được {}: {e}", install_dir.display()))?;
+
+    // Automatically remove any legacy Windows TSF DLL & Win+Space profile from previous versions
+    on_progress(25, "Đang gỡ bộ gõ Windows TSF cũ (không cần Win+Space)...");
+    let old_dll_x64 = install_dir.join("ultikey_tsf.dll");
+    let old_dll_x86 = install_dir.join("ultikey_tsf_x86.dll");
+    purge_legacy_windows_input_profiles();
+    if old_dll_x64.exists() {
+        let _ = run_hidden(
+            r"C:\Windows\System32\regsvr32.exe",
+            &["/u", "/s", &old_dll_x64.to_string_lossy()],
+        );
+        if fs::remove_file(&old_dll_x64).is_err() {
+            schedule_delete_locked_file(&old_dll_x64);
+        }
+    }
+    let regsvr32_x86 = Path::new(r"C:\Windows\SysWOW64\regsvr32.exe");
+    if old_dll_x86.exists() && regsvr32_x86.is_file() {
+        let _ = run_hidden(
+            &regsvr32_x86.to_string_lossy(),
+            &["/u", "/s", &old_dll_x86.to_string_lossy()],
+        );
+        if fs::remove_file(&old_dll_x86).is_err() {
+            schedule_delete_locked_file(&old_dll_x86);
+        }
+    }
+    cleanup_tsf_registry_fallback();
     sweep_old_dlls(&install_dir);
 
-    let dll_x64_path = install_dir.join("ultikey_tsf.dll");
-    let dll_x86_path = install_dir.join("ultikey_tsf_x86.dll");
+    on_progress(45, "Đang giải nén UltiKey vào C:\\Program Files\\UltiKey...");
     let gui_path = install_dir.join("UltiKey.exe");
     let ctl_path = install_dir.join("ultikey-ctl.exe");
-
-    let mut dll_hotswapped = false;
-    dll_hotswapped |= write_file_with_hotswap(&dll_x64_path, PAYLOAD_TSF_DLL_X64)?;
-    dll_hotswapped |= write_file_with_hotswap(&dll_x86_path, PAYLOAD_TSF_DLL_X86)?;
     let _ = write_file_with_hotswap(&gui_path, PAYLOAD_GUI_EXE)?;
     let _ = write_file_with_hotswap(&ctl_path, PAYLOAD_CTL_EXE)?;
 
-    on_progress(50, "Đang cấu hình thư mục dữ liệu & phân quyền AppContainer...");
+    on_progress(65, "Đang cấu hình thư mục dữ liệu...");
     let data_dir = PathBuf::from(DATA_DIR);
     let log_dir = data_dir.join("logs");
     fs::create_dir_all(&log_dir)
@@ -804,58 +805,19 @@ pub fn perform_install(
 
     let _ = run_hidden(
         ICACLS_EXE,
-        &[
-            DATA_DIR,
-            "/grant",
-            "*S-1-15-2-1:(OI)(CI)(RX)",
-            "/grant",
-            "*S-1-15-2-2:(OI)(CI)(RX)",
-            "/grant",
-            "*S-1-5-32-545:(OI)(CI)(M)",
-            "/Q",
-        ],
+        &[DATA_DIR, "/grant", "*S-1-5-32-545:(OI)(CI)(M)", "/Q"],
     );
     let log_dir_s = log_dir.to_string_lossy().to_string();
     let _ = run_hidden(
         ICACLS_EXE,
-        &[
-            &log_dir_s,
-            "/grant",
-            "*S-1-15-2-1:(OI)(CI)(M)",
-            "/grant",
-            "*S-1-15-2-2:(OI)(CI)(M)",
-            "/grant",
-            "*S-1-5-32-545:(OI)(CI)(M)",
-            "/Q",
-        ],
-    );
-    // Allow Low-IL & LPAC sandboxed hosts (Edge/Chrome/WebView2) to write logs and per-app states.
-    let _ = run_hidden(
-        ICACLS_EXE,
-        &[&log_dir_s, "/setintegritylevel", "(OI)(CI)L", "/Q"],
+        &[&log_dir_s, "/grant", "*S-1-5-32-545:(OI)(CI)(M)", "/Q"],
     );
 
     if !data_dir.join("config.json").exists() {
         let _ = run_hidden(&ctl_path.to_string_lossy(), &["method", "telex"]);
     }
 
-    on_progress(75, "Đang đăng ký bộ gõ Windows TSF (64-bit & 32-bit WoW64)...");
-    run_hidden(
-        r"C:\Windows\System32\regsvr32.exe",
-        &["/s", &dll_x64_path.to_string_lossy()],
-    )?;
-    let regsvr32_x86 = Path::new(r"C:\Windows\SysWOW64\regsvr32.exe");
-    if regsvr32_x86.is_file() {
-        run_hidden(
-            &regsvr32_x86.to_string_lossy(),
-            &["/s", &dll_x86_path.to_string_lossy()],
-        )?;
-    }
-    sync_windows_input_profiles(true);
-    ensure_silent_language_hotkey();
-
-    on_progress(90, "Đang tạo lối tắt, đăng ký Installed Apps & khởi động...");
-    // Copy running UltiKeySetup.exe into Program Files so Windows Settings -> Installed Apps can uninstall natively
+    on_progress(85, "Đang tạo lối tắt, đăng ký Installed Apps & khởi động...");
     let setup_copy_path = install_dir.join("UltiKeySetup.exe");
     if let Ok(cur_exe) = std::env::current_exe()
         && !cur_exe
@@ -869,10 +831,9 @@ pub fn perform_install(
 
     if opts.create_shortcuts {
         for lnk in shortcut_paths() {
-            let _ = create_shortcut(&lnk, &gui_path, "UltiKey — Bộ gõ tiếng Việt (Windows TSF)");
+            let _ = create_shortcut(&lnk, &gui_path, "UltiKey — Bộ gõ tiếng Việt");
         }
     }
-    // Flush Windows Shell & Taskbar icon cache so updated icons take effect immediately
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
@@ -882,19 +843,13 @@ pub fn perform_install(
         set_autostart_registry(None);
     }
 
-    if opts.restart_explorer_on_upgrade && dll_hotswapped {
-        on_progress(95, "Đang khởi động lại Windows Explorer để nạp ngay DLL mới...");
-        restart_windows_explorer();
-        sweep_old_dlls(&install_dir);
-    }
-
     if opts.launch_after {
         launch_unelevated(&gui_path);
     }
 
     on_progress(100, "Cài đặt UltiKey thành công!");
     Ok(format!(
-        "Đã cài đặt UltiKey v0.2 tại {}\nBấm Win + Space để chọn 'UltiKey (Telex/VNI)'.",
+        "Đã cài đặt UltiKey v0.2 tại {}\nBộ gõ chạy độc lập (không cần Win+Space). Bấm Alt+Z hoặc icon khay hệ thống để đổi Anh/Việt.",
         install_dir.display()
     ))
 }
@@ -908,7 +863,7 @@ pub fn perform_uninstall(mut on_progress: impl FnMut(u32, &str)) -> Result<Strin
     let dll_x86_path = install_dir.join("ultikey_tsf_x86.dll");
 
     on_progress(50, "Đang gỡ đăng ký bộ gõ Windows TSF (x64 & x86)...");
-    sync_windows_input_profiles(false);
+    purge_legacy_windows_input_profiles();
     if dll_x64_path.exists() {
         let _ = run_hidden(
             r"C:\Windows\System32\regsvr32.exe",

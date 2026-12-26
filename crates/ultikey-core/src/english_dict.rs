@@ -292,6 +292,7 @@ const ENGLISH_OVERRIDE_WORDS: &[&str] = &[
     "deploy",
     "depth",
     "derive",
+    "desc",
     "desert",
     "design",
     "desire",
@@ -1546,6 +1547,7 @@ const ENGLISH_OVERRIDE_WORDS: &[&str] = &[
     "phase",
     "phone",
     "photo",
+    "photos",
     "phrase",
     "physics",
     "piano",
@@ -2795,7 +2797,6 @@ const ENGLISH_OVERRIDE_WORDS: &[&str] = &[
     "soak",
     "soap",
     "soapy",
-    "soar",
     "sob",
     "sober",
     "soberly",
@@ -3692,7 +3693,6 @@ const ENGLISH_OVERRIDE_WORDS: &[&str] = &[
     "thumb",
     "thump",
     "thunder",
-    "thus",
     "thwack",
     "thwart",
     "thy",
@@ -3799,7 +3799,6 @@ const ENGLISH_OVERRIDE_WORDS: &[&str] = &[
     "tone",
     "toner",
     "tong",
-    "tongs",
     "tongue",
     "tonic",
     "tonight",
@@ -3864,7 +3863,6 @@ const ENGLISH_OVERRIDE_WORDS: &[&str] = &[
     "towel",
     "tower",
     "towhead",
-    "towns",
     "toxemia",
     "toxic",
     "toxin",
@@ -5125,9 +5123,11 @@ pub fn is_english_override(raw_word: &str) -> bool {
         return true;
     }
     // Zero-Vietnamese-collision suffixes: `-es`, `-ed`, `-ing` on Telex-trigger stems
+    // English stems ending in `e` never take `-es` or `-ed` (e.g., `suees` = Vietnamese `suế`, not `sue`+`es`).
     for suffix in ["es", "ed", "ing"] {
         if let Some(stem) = lower.strip_suffix(suffix)
             && stem.len() >= 3
+            && !(matches!(suffix, "es" | "ed") && stem.ends_with('e'))
             && has_telex_trigger(stem)
             && ENGLISH_OVERRIDE_WORDS.binary_search(&stem).is_ok()
         {
@@ -5161,6 +5161,14 @@ mod tests {
         assert!(is_english_override("test"));
         assert!(is_english_override("Windows"));
         assert!(is_english_override("loop"));
+        assert!(is_english_override("boxes"));
+        assert!(is_english_override("tested"));
+        assert!(is_english_override("usize"));
         assert!(!is_english_override("tieengs"));
+        assert!(!is_english_override("suees"));
+        assert!(!is_english_override("thus"));
+        assert!(!is_english_override("soar"));
+        assert!(!is_english_override("tongs"));
+        assert!(!is_english_override("towns"));
     }
 }

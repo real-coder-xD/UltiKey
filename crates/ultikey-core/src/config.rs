@@ -18,6 +18,8 @@ fn default_true() -> bool {
 /// Configurable TSF Preserved Key for quick per-app Vietnamese/English toggling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AppToggleHotkey {
+    WinSpace,
+    CtrlShift,
     #[default]
     AltZ,
     CtrlAltZ,
@@ -28,6 +30,8 @@ pub enum AppToggleHotkey {
 impl AppToggleHotkey {
     pub fn label(self) -> &'static str {
         match self {
+            AppToggleHotkey::WinSpace => "Win + Space",
+            AppToggleHotkey::CtrlShift => "Ctrl + Shift",
             AppToggleHotkey::AltZ => "Alt + Z",
             AppToggleHotkey::CtrlAltZ => "Ctrl + Alt + Z",
             AppToggleHotkey::CtrlShiftZ => "Ctrl + Shift + Z",
@@ -62,6 +66,34 @@ pub struct AppConfig {
     /// When false, macros expand only on Space / Enter / Tab.
     #[serde(default = "default_true")]
     pub macro_on_punctuation: bool,
+    /// When true, macros still expand even when Vietnamese typing is toggled OFF (English `E` mode).
+    #[serde(default)]
+    pub macros_in_english: bool,
+    /// When true, long or multi-line macros are pasted atomically via Clipboard (`Ctrl+V` + restore)
+    /// for instant speed instead of slow per-character key injection.
+    #[serde(default = "default_true")]
+    pub macro_paste_clipboard: bool,
+    /// When true, fixes browser omnibox (Chrome/Edge/Firefox) and Excel inline autocomplete
+    /// highlight collisions before sending Backspaces during diacritic replacement.
+    #[serde(default = "default_true")]
+    pub fix_autocomplete: bool,
+    /// When true, automatically capitalizes the first letter after `Enter` or `.`, `!`, `?` + space.
+    #[serde(default)]
+    pub auto_capitalize_sentence: bool,
+    /// When true, allows `f`, `j`, `w`, `z` as valid initial consonants in Vietnamese spell-check.
+    #[serde(default)]
+    pub allow_fjzw_consonants: bool,
+    /// When true, automatically bypasses Vietnamese typing whenever the focused window's active
+    /// Windows keyboard layout is neither US English (`0x0409`) nor Vietnamese (`0x042A`).
+    #[serde(default)]
+    pub disable_on_non_us_layout: bool,
+    /// When true, displays a brief click-through floating `V / E` badge when toggling language.
+    #[serde(default = "default_true")]
+    pub show_ve_osd: bool,
+    /// When true, registers an elevated Windows Task Scheduler logon entry (`/RL HIGHEST`) so
+    /// UltiKey can type Vietnamese inside Administrator windows without UAC prompts.
+    #[serde(default)]
+    pub run_as_admin: bool,
     /// When true, `UltiKey.exe` registers global hotkeys (`Ctrl+Shift+F6..F9`) for quick clipboard conversion and Telex/VNI toggle.
     #[serde(default = "default_true")]
     pub global_hotkeys: bool,
@@ -135,6 +167,14 @@ impl Default for AppConfig {
             bracket_shortcuts: false,
             macros_enabled: true,
             macro_on_punctuation: true,
+            macros_in_english: false,
+            macro_paste_clipboard: true,
+            fix_autocomplete: true,
+            auto_capitalize_sentence: false,
+            allow_fjzw_consonants: false,
+            disable_on_non_us_layout: false,
+            show_ve_osd: true,
+            run_as_admin: false,
             global_hotkeys: true,
             remember_app_state: true,
             app_toggle_hotkey: AppToggleHotkey::AltZ,
@@ -228,6 +268,7 @@ impl AppConfig {
             english_dict_override: self.english_dict_override,
             quick_telex: self.quick_telex,
             bracket_shortcuts: self.bracket_shortcuts,
+            allow_fjzw_consonants: self.allow_fjzw_consonants,
             ignore_words: self.custom_ignore_words.clone(),
             enabled: self.enabled && !app_forces_english,
         }
@@ -818,6 +859,7 @@ mod tests {
             preview_macro_template("Val: {clip} {cursor}", &clip_ctx),
             "Val: Use {cursor} in UltiKey |"
         );
+        assert_eq!(AppToggleHotkey::WinSpace.label(), "Win + Space");
         assert_eq!(AppToggleHotkey::CtrlAltZ.label(), "Ctrl + Alt + Z");
         assert_eq!(AppToggleHotkey::CtrlShiftZ.label(), "Ctrl + Shift + Z");
     }
@@ -839,5 +881,57 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(!parsed.composition_underline);
+    }
+
+    #[test]
+    fn upgrade_pack_fields_default_cleanly_on_legacy_json_and_roundtrip() {
+        assert_eq!(AppToggleHotkey::CtrlShift.label(), "Ctrl + Shift");
+        let hk_json = serde_json::to_string(&AppToggleHotkey::CtrlShift).unwrap();
+        let hk_back: AppToggleHotkey = serde_json::from_str(&hk_json).unwrap();
+        assert_eq!(hk_back, AppToggleHotkey::CtrlShift);
+
+        // Minimal legacy JSON without any of the 8 new upgrade-pack fields
+        let legacy = r#"{
+            "method": "Telex",
+            "tone_style": "Modern",
+            "enabled": true,
+            "auto_restore_english": true,
+            "english_dict_override": true,
+            "smart_app_switch": true,
+            "english_apps": ["code.exe"],
+            "macros": {";vn": "Việt Nam"}
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).expect("legacy config must deserialize");
+        assert!(cfg.fix_autocomplete);
+        assert!(cfg.macro_paste_clipboard);
+        assert!(cfg.show_ve_osd);
+        assert!(!cfg.macros_in_english);
+        assert!(!cfg.auto_capitalize_sentence);
+        assert!(!cfg.allow_fjzw_consonants);
+        assert!(!cfg.disable_on_non_us_layout);
+        assert!(!cfg.run_as_admin);
+        assert!(!cfg.to_engine_config(None).allow_fjzw_consonants);
+
+        let mut custom = cfg;
+        custom.fix_autocomplete = false;
+        custom.macro_paste_clipboard = false;
+        custom.show_ve_osd = false;
+        custom.macros_in_english = true;
+        custom.auto_capitalize_sentence = true;
+        custom.allow_fjzw_consonants = true;
+        custom.disable_on_non_us_layout = true;
+        custom.run_as_admin = true;
+        custom.app_toggle_hotkey = AppToggleHotkey::CtrlShift;
+        let round: AppConfig = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert!(!round.fix_autocomplete);
+        assert!(!round.macro_paste_clipboard);
+        assert!(!round.show_ve_osd);
+        assert!(round.macros_in_english);
+        assert!(round.auto_capitalize_sentence);
+        assert!(round.allow_fjzw_consonants);
+        assert!(round.disable_on_non_us_layout);
+        assert!(round.run_as_admin);
+        assert_eq!(round.app_toggle_hotkey, AppToggleHotkey::CtrlShift);
+        assert!(round.to_engine_config(None).allow_fjzw_consonants);
     }
 }

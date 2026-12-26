@@ -9,20 +9,11 @@ impl UltiKeyApp {
         }
         ui.ctx().request_repaint_after(Duration::from_secs(2));
 
-        ui.label(
-            RichText::new("Nhật ký & Gỡ lỗi")
-                .size(20.0)
-                .strong()
-                .color(p.text_primary),
+        let logs_sub = format!(
+            "Tệp log xoay vòng tự động (1 MB): {}",
+            default_log_path().display()
         );
-        ui.label(
-            RichText::new(format!(
-                "Tệp log xoay vòng tự động (1 MB): {}",
-                default_log_path().display()
-            ))
-            .size(12.0)
-            .color(p.text_secondary),
-        );
+        page_header(ui, p, NavIcon::Logs, "Nhật ký & Gỡ lỗi", &logs_sub);
         ui.add_space(12.0);
 
         section_card(ui, p, None, |ui| {
@@ -50,12 +41,13 @@ impl UltiKeyApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.log_only_errors, "Chỉ hiện ERROR / WARN");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_action_button(
+                    if icon_action_button_width(
                         ui,
                         p,
                         Some(ActionIcon::Trash),
                         "Xóa log",
                         ButtonTone::Danger,
+                        Some(96.0),
                     )
                     .clicked()
                     {
@@ -71,23 +63,25 @@ impl UltiKeyApp {
                             }
                         }
                     }
-                    if icon_action_button(
+                    if icon_action_button_width(
                         ui,
                         p,
-                        Some(ActionIcon::External),
+                        Some(ActionIcon::File),
                         "Notepad",
                         ButtonTone::Secondary,
+                        Some(96.0),
                     )
                     .clicked()
                     {
                         Self::open_log_notepad();
                     }
-                    if icon_action_button(
+                    if icon_action_button_width(
                         ui,
                         p,
                         Some(ActionIcon::Refresh),
                         "Làm mới",
                         ButtonTone::Secondary,
+                        Some(96.0),
                     )
                     .clicked()
                     {
@@ -99,18 +93,23 @@ impl UltiKeyApp {
 
         ui.add_space(10.0);
 
-        // Terminal-style log viewer card
+        // Terminal-style log viewer card (fills 100% available width & remaining vertical height)
+        let log_h = (ui.available_height() - 36.0).max(280.0);
         egui::Frame::new()
             .fill(p.bg_input)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(CornerRadius::same(5))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let inner_w = ui.available_width();
+                ui.set_width(inner_w);
                 ScrollArea::vertical()
-                    .max_height(250.0)
+                    .auto_shrink([false, false])
+                    .min_scrolled_height(log_h)
+                    .max_height(log_h)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         let filtered: Vec<&String> = self
                             .log_lines
                             .iter()

@@ -39,20 +39,14 @@ try {
         }
     }
 
-    Write-Host "[1/4] Building UltiKey x64 release binaries (TSF DLL + GUI + CLI)..." -ForegroundColor Cyan
-    & $CargoExe build --release --workspace --target-dir $BuildTargetDir
+    Write-Host "[1/3] Building UltiKey x64 release binaries (GUI + Hook Engine + CLI)..." -ForegroundColor Cyan
+    & $CargoExe build --release -p ultikey-gui -p ultikey-ctl --target-dir $BuildTargetDir
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[2/4] Building UltiKey x86 (32-bit WoW64) TSF DLL..." -ForegroundColor Cyan
-    & $CargoExe build --release -p ultikey-tsf --target i686-pc-windows-msvc --target-dir $BuildTargetDir
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    Write-Host "[3/4] Staging embedded payloads for UltiKeySetup.exe..." -ForegroundColor Cyan
+    Write-Host "[2/3] Staging embedded payloads for UltiKeySetup.exe..." -ForegroundColor Cyan
     $PayloadDir = Join-Path $Root "crates\ultikey-setup\payload"
     New-Item -ItemType Directory -Path $PayloadDir -Force | Out-Null
     $StagedFiles = @(
-        @{ Src = (Join-Path $ReleaseDir "ultikey_tsf.dll"); Dst = (Join-Path $PayloadDir "ultikey_tsf.dll") },
-        @{ Src = (Join-Path $ReleaseDirX86 "ultikey_tsf.dll"); Dst = (Join-Path $PayloadDir "ultikey_tsf_x86.dll") },
         @{ Src = (Join-Path $ReleaseDir "ultikey-gui.exe"); Dst = (Join-Path $PayloadDir "UltiKey.exe") },
         @{ Src = (Join-Path $ReleaseDir "ultikey-ctl.exe"); Dst = (Join-Path $PayloadDir "ultikey-ctl.exe") }
     )
@@ -63,7 +57,7 @@ try {
         (Get-Item $Pair.Dst).LastWriteTimeUtc = $NowUtc
     }
 
-    Write-Host "[4/4] Compiling standalone UltiKeySetup.exe..." -ForegroundColor Cyan
+    Write-Host "[3/3] Compiling standalone UltiKeySetup.exe..." -ForegroundColor Cyan
     & $CargoExe build --release --manifest-path (Join-Path $Root "crates\ultikey-setup\Cargo.toml") --target-dir $BuildTargetDir
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

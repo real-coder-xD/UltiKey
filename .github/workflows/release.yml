@@ -1,4 +1,4 @@
-# GitHub Actions | .github/workflows/release.yml | Triple-Arch (x64 + x86 + ARM64) CI, Test & Release Pipeline
+# GitHub Actions | .github/workflows/release.yml | Windows x64 CI, Test & Release Pipeline
 name: UltiKey CI & Release
 
 on:
@@ -21,25 +21,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust stable with x64, x86, and ARM64 Windows targets
+      - name: Install Rust stable (Windows x64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc,aarch64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc
 
-      - name: Run Clippy lint gate across workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Clippy lint gate across workspace & installer
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/ultikey-setup/Cargo.toml --all-targets -- -D warnings
 
       - name: Run full unit, stress, fuzz, and benchmark audit suites
-        run: cargo test --release --workspace -- --nocapture
+        run: |
+          cargo test --release --workspace -- --nocapture
+          cargo test --release --manifest-path crates/ultikey-setup/Cargo.toml -- --nocapture
 
-      - name: Build x64 release binaries (TSF DLL + GUI + CLI)
-        run: cargo build --release --workspace --target x86_64-pc-windows-msvc
-
-      - name: Build x86 (32-bit WoW64) TSF DLL
-        run: cargo build --release -p ultikey-tsf --target i686-pc-windows-msvc
-
-      - name: Build ARM64 (Windows on ARM) TSF DLL
-        run: cargo build --release -p ultikey-tsf --target aarch64-pc-windows-msvc
+      - name: Build x64 release binaries (GUI + Hook Engine + CLI)
+        run: cargo build --release -p ultikey-gui -p ultikey-ctl --target x86_64-pc-windows-msvc
 
       - name: Stage payloads, optionally sign payloads, build & sign UltiKeySetup.exe
         env:
@@ -48,8 +46,6 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path "crates/ultikey-setup/payload" -Force | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/ultikey_tsf.dll" "crates/ultikey-setup/payload/ultikey_tsf.dll" -Force
-          Copy-Item "target/i686-pc-windows-msvc/release/ultikey_tsf.dll" "crates/ultikey-setup/payload/ultikey_tsf_x86.dll" -Force
           Copy-Item "target/x86_64-pc-windows-msvc/release/ultikey-gui.exe" "crates/ultikey-setup/payload/UltiKey.exe" -Force
           Copy-Item "target/x86_64-pc-windows-msvc/release/ultikey-ctl.exe" "crates/ultikey-setup/payload/ultikey-ctl.exe" -Force
 
@@ -60,13 +56,13 @@ jobs:
           }
           try {
             if ($pfx) {
-              # Sign inner payloads BEFORE compiling UltiKeySetup.exe so embedded DLLs/EXEs are signed
+              # Sign inner payloads BEFORE compiling UltiKeySetup.exe so embedded EXEs are signed
               .\scripts\sign-local.ps1 -PfxPath $pfx -PfxPassword $env:SIGN_PFX_PASSWORD -PayloadsOnly
             }
-            cargo clippy --manifest-path crates/ultikey-setup/Cargo.toml -- -D warnings
             cargo build --release --manifest-path crates/ultikey-setup/Cargo.toml
             Copy-Item "crates/ultikey-setup/target/release/ultikey-setup.exe" "UltiKeySetup.exe" -Force
             Copy-Item "crates/ultikey-setup/payload/UltiKey.exe" "UltiKey.exe" -Force
+            Copy-Item "crates/ultikey-setup/payload/ultikey-ctl.exe" "ultikey-ctl.exe" -Force
             if ($pfx) {
               .\scripts\sign-local.ps1 -PfxPath $pfx -PfxPassword $env:SIGN_PFX_PASSWORD
             }
@@ -80,7 +76,7 @@ jobs:
           $files = @(
             "UltiKeySetup.exe",
             "UltiKey.exe",
-            "target/aarch64-pc-windows-msvc/release/ultikey_tsf.dll"
+            "ultikey-ctl.exe"
           ) | Where-Object { Test-Path $_ }
           $lines = foreach ($f in $files) {
             $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
@@ -96,7 +92,7 @@ jobs:
           path: |
             UltiKeySetup.exe
             UltiKey.exe
-            target/aarch64-pc-windows-msvc/release/ultikey_tsf.dll
+            ultikey-ctl.exe
             SHA256SUMS.txt
 
       - name: Publish GitHub Release on version tag
@@ -107,5 +103,5 @@ jobs:
           files: |
             UltiKeySetup.exe
             UltiKey.exe
-            target/aarch64-pc-windows-msvc/release/ultikey_tsf.dll
+            ultikey-ctl.exe
             SHA256SUMS.txt

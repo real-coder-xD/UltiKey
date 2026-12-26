@@ -12,19 +12,18 @@ use ultikey_core::logger::{default_log_path, read_tail_lines};
 use ultikey_core::{InputMethod, ToneStyle};
 
 fn print_help() {
-    println!("UltiKey Control CLI (Zero-Daemon Windows TSF IME)");
+    println!("UltiKey Control CLI (Standalone Hook Vietnamese IME)");
     println!("Config: {}", AppConfig::default_path().display());
     println!("Log   : {}\n", default_log_path().display());
     println!("Cac lenh:");
     println!("  ultikey-ctl status                      Xem cau hinh hien tai");
-    println!("  ultikey-ctl doctor                      Kiem tra suc khoe he thong TSF (x64/x86/COM/Log)");
+    println!("  ultikey-ctl doctor                      Kiem tra suc khoe he thong UltiKey");
     println!("  ultikey-ctl method <telex|simple|vni>   Doi kieu go (Telex / Simple Telex / VNI)");
     println!("  ultikey-ctl tone <modern|classic>       Doi quy tac bo dau (hoa/hòa)");
     println!("  ultikey-ctl quicktelex <on|off>         Bat/tat Go nhanh phu am dau (cc->ch, nn->ng...)");
-    println!("  ultikey-ctl hotkeys <on|off>            Bat/tat phim tat toan cuc (Ctrl+Shift+F6..F9)");
-    println!("  ultikey-ctl apphotkey <altz|ctrlaltz|ctrlshiftz|off>  Doi phim bat/tat V/E theo App");
+    println!("  ultikey-ctl hotkeys <on|off>            Bat/tat phim tat toan cuc (Ctrl+Shift+F6..F9 & Ctrl+Alt+S)");
+    println!("  ultikey-ctl apphotkey <winspace|ctrlshift|altz|ctrlaltz|ctrlshiftz|off>  Doi phim bat/tat V/E");
     println!("  ultikey-ctl esc <on|off>                Bat/tat phim Esc hoan tac tu ve ASCII goc");
-    println!("  ultikey-ctl underline <on|off>          Bat/tat net gach chan duoi tu dang go");
     println!("  ultikey-ctl toggle                      Bat/tat bo go mac dinh");
     println!("  ultikey-ctl debug <on|off>              Bat/tat ghi Debug Log chi tiet");
     println!("  ultikey-ctl logs [N]                    Xem N dong cuoi trong ultikey.log (mac dinh 40)");
@@ -38,9 +37,9 @@ fn print_help() {
     println!("  ultikey-ctl app list                    Liet ke app tu tat tieng Viet");
     println!("  ultikey-ctl app add <exe>               Them app tu tat tieng Viet (vd: Code.exe)");
     println!("  ultikey-ctl app rm <exe>                Xoa app khoi danh sach tu tat");
-    println!("  ultikey-ctl app memory <list|clear>     Xem hoac xoa bo nho Anh/Viet da hoc theo App (Alt+Z)");
+    println!("  ultikey-ctl app memory <list|clear>     Xem hoac xoa bo nho Anh/Viet da hoc theo App");
     println!("  ultikey-ctl open                        Mo file config.json bang Notepad");
-    println!("\nDoi ngon ngu he thong (ENG <-> VIE): Win + Space");
+    println!("\nDoi tieng Viet <-> tieng Anh: theo cau hinh apphotkey (mac dinh Win + Space) hoac bam icon khay he thong");
 }
 
 fn usage_exit(msg: &str) -> ! {
@@ -69,7 +68,7 @@ fn main() {
 
     // Commands that must remain usable even when `config.json` has a JSON syntax error.
     if cmd == "doctor" {
-        println!("=== UltiKey TSF Health Doctor ===");
+        println!("=== UltiKey Health Doctor ===");
         let checks = run_tsf_doctor();
         let mut has_err = false;
         for c in &checks {
@@ -128,20 +127,27 @@ fn main() {
                 cfg.app_toggle_hotkey.label()
             );
             println!("  Esc hoan tac goc : {}", cfg.esc_restore_raw);
-            println!("  Gach chan dang go: {}", cfg.composition_underline);
+            println!("  Sua goi y Web/XLS: {}", cfg.fix_autocomplete);
+            println!("  Tu viet hoa cau  : {}", cfg.auto_capitalize_sentence);
+            println!("  Phu am f,j,w,z   : {}", cfg.allow_fjzw_consonants);
+            println!("  Tat khi khac US  : {}", cfg.disable_on_non_us_layout);
+            println!("  O noi V/E (OSD)  : {}", cfg.show_ve_osd);
+            println!("  Chay Admin logon : {}", cfg.run_as_admin);
             println!(
-                "  Bang go tat      : {} macros (bat={}, dau cau={})",
+                "  Bang go tat      : {} macros (bat={}, dau cau={}, ca che do E={}, dan nhanh={})",
                 cfg.macros.len(),
                 cfg.macros_enabled,
-                cfg.macro_on_punctuation
+                cfg.macro_on_punctuation,
+                cfg.macros_in_english,
+                cfg.macro_paste_clipboard
             );
             println!(
-                "  Phim tat toan cuc: {} (Ctrl+Shift+F6..F9)",
+                "  Phim tat toan cuc: {} (Ctrl+Shift+F6..F9 & Ctrl+Alt+S)",
                 cfg.global_hotkeys
             );
             println!("  Debug Log        : {} ({})", cfg.debug_log, default_log_path().display());
             println!("  File cau hinh    : {}", cfg_path.display());
-            println!("  Doi Anh / Viet   : Win + Space");
+            println!("  Doi Anh / Viet   : {}", cfg.app_toggle_hotkey.label());
         }
         "quicktelex" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("on") | Some("1") | Some("true") => {
@@ -160,7 +166,7 @@ fn main() {
             Some("on") | Some("1") | Some("true") => {
                 cfg.global_hotkeys = true;
                 dirty = true;
-                println!("Da BAT phim tat toan cuc (Ctrl+Shift+F6..F9).");
+                println!("Da BAT phim tat toan cuc (Ctrl+Shift+F6..F9 & Ctrl+Alt+S).");
             }
             Some("off") | Some("0") | Some("false") => {
                 cfg.global_hotkeys = false;
@@ -181,19 +187,6 @@ fn main() {
                 println!("Da TAT phim Esc hoan tac tu goc.");
             }
             _ => usage_exit("Dung: ultikey-ctl esc <on|off>"),
-        },
-        "underline" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
-            Some("on") | Some("1") | Some("true") => {
-                cfg.composition_underline = true;
-                dirty = true;
-                println!("Da BAT gach chan tu dang go.");
-            }
-            Some("off") | Some("0") | Some("false") => {
-                cfg.composition_underline = false;
-                dirty = true;
-                println!("Da TAT gach chan tu dang go (go tron khong gach chan).");
-            }
-            _ => usage_exit("Dung: ultikey-ctl underline <on|off>"),
         },
         "debug" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("on") | Some("1") | Some("true") => {
@@ -227,6 +220,16 @@ fn main() {
             }
         }
         "apphotkey" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("winspace") | Some("win+space") => {
+                cfg.app_toggle_hotkey = AppToggleHotkey::WinSpace;
+                dirty = true;
+                println!("Da dat phim chuyen V/E: Win + Space");
+            }
+            Some("ctrlshift") | Some("ctrl+shift") => {
+                cfg.app_toggle_hotkey = AppToggleHotkey::CtrlShift;
+                dirty = true;
+                println!("Da dat phim chuyen V/E: Ctrl + Shift");
+            }
             Some("altz") | Some("alt+z") => {
                 cfg.app_toggle_hotkey = AppToggleHotkey::AltZ;
                 dirty = true;
@@ -247,7 +250,7 @@ fn main() {
                 dirty = true;
                 println!("Da TAT phim chuyen V/E theo App.");
             }
-            _ => usage_exit("Dung: ultikey-ctl apphotkey <altz|ctrlaltz|ctrlshiftz|off>"),
+            _ => usage_exit("Dung: ultikey-ctl apphotkey <winspace|ctrlshift|altz|ctrlaltz|ctrlshiftz|off>"),
         },
         "method" => match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("telex") => {

@@ -27,7 +27,7 @@ const FINAL_VALID_VOWELS: &[&[BaseVowel]] = {
         &[Y, ECirc],
         // Triphthongs
         &[I, ECirc, U], &[Y, ECirc, U],
-        &[O, A, I], &[O, A, Y], &[O, E, O],
+        &[O, A, I], &[O, A, O], &[O, A, Y], &[O, E, O],
         &[U, A, Y], &[U, ACirc, Y], &[U, OCirc, I], &[U, Y, A], &[U, Y, ECirc], &[U, Y, U],
         &[UHorn, OHorn, I], &[UHorn, OHorn, U],
     ]
@@ -57,7 +57,11 @@ const TRANSITIONAL_VOWELS: &[&[BaseVowel]] = {
 };
 
 pub fn is_valid_initial(s: &str) -> bool {
-    VALID_INITIALS.contains(&s)
+    is_valid_initial_with_opts(s, false)
+}
+
+pub fn is_valid_initial_with_opts(s: &str, allow_fjzw: bool) -> bool {
+    VALID_INITIALS.contains(&s) || (allow_fjzw && matches!(s, "f" | "j" | "w" | "z"))
 }
 
 pub fn is_valid_coda(s: &str) -> bool {
@@ -87,7 +91,27 @@ pub fn is_plausible_vietnamese(
     has_vietnamese_mark: bool,
     is_final: bool,
 ) -> bool {
-    if !is_valid_initial(initial) || !is_valid_coda(coda) {
+    is_plausible_vietnamese_with_opts(
+        initial,
+        vowels,
+        coda,
+        tone,
+        has_vietnamese_mark,
+        is_final,
+        false,
+    )
+}
+
+pub fn is_plausible_vietnamese_with_opts(
+    initial: &str,
+    vowels: &[BaseVowel],
+    coda: &str,
+    tone: Tone,
+    has_vietnamese_mark: bool,
+    is_final: bool,
+    allow_fjzw: bool,
+) -> bool {
+    if !is_valid_initial_with_opts(initial, allow_fjzw) || !is_valid_coda(coda) {
         return false;
     }
     let has_structural_mark =
@@ -110,7 +134,7 @@ pub fn is_plausible_vietnamese(
     }
     if vowels.is_empty() {
         if !is_final {
-            return is_valid_initial(initial);
+            return is_valid_initial_with_opts(initial, allow_fjzw);
         }
         return initial == "đ" || (!has_vietnamese_mark && initial.len() <= 3);
     }

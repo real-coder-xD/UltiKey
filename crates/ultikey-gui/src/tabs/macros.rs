@@ -4,67 +4,66 @@ use crate::*;
 
 impl UltiKeyApp {
     pub(crate) fn render_macros_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Gõ tắt (Macro v2)")
-                        .size(20.0)
-                        .strong()
-                        .color(p.text_primary),
-                );
-                ui.label(
-                    RichText::new(
-                        "Hỗ trợ tiền tố (; / @ #), giữ HOA/thường, nhiều dòng (\\n), múi giờ thật và biến {clip}, {date}, {time}, {user}.",
-                    )
-                    .size(12.0)
-                    .color(p.text_secondary),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_action_button(
+        split_row(
+            ui,
+            "macros_header_row",
+            296.0,
+            |ui| {
+                page_header(
                     ui,
                     p,
-                    Some(ActionIcon::External),
+                    NavIcon::Macros,
+                    "Gõ tắt (Macro v2)",
+                    "Hỗ trợ ; / @ #, giữ HOA/thường, nhiều dòng và biến động ({clip}, {date}...).",
+                );
+            },
+            |ui| {
+                if icon_action_button_width(
+                    ui,
+                    p,
+                    Some(ActionIcon::Export),
                     "Xuất (.txt)",
                     ButtonTone::Secondary,
+                    Some(124.0),
                 )
                 .clicked()
                 {
                     let ctx = ui.ctx().clone();
                     self.spawn_file_dialog(&ctx, FileDialogAction::ExportUnikeyMacro, || {
                         file_dialog::pick_save_file(
-                            "Xuất bảng gõ tắt UniKey / UltiKey",
+                            "Xuất bảng gõ tắt UltiKey",
                             "ultikey-macros.txt",
                             "txt",
                             None,
-                            &[("UniKey Macro (*.txt)", "*.txt"), ("Tất cả tệp (*.*)", "*.*")],
+                            &[("Bảng gõ tắt (*.txt)", "*.txt"), ("Tất cả tệp (*.*)", "*.*")],
                         )
                     });
                 }
-                if icon_action_button(
+                if icon_action_button_width(
                     ui,
                     p,
-                    Some(ActionIcon::External),
-                    "Nhập UniKey (.txt)",
+                    Some(ActionIcon::Import),
+                    "Nhập (.txt)",
                     ButtonTone::Secondary,
+                    Some(124.0),
                 )
                 .clicked()
                 {
                     let ctx = ui.ctx().clone();
                     self.spawn_file_dialog(&ctx, FileDialogAction::ImportUnikeyMacro, || {
                         file_dialog::pick_open_file(
-                            "Chọn file gõ tắt UniKey / EVKey (ukmacro.txt)",
+                            "Chọn tệp bảng gõ tắt (.txt)",
                             None,
-                            &[("UniKey Macro (*.txt)", "*.txt"), ("Tất cả tệp (*.*)", "*.*")],
+                            &[("Bảng gõ tắt (*.txt)", "*.txt"), ("Tất cả tệp (*.*)", "*.*")],
                         )
                     });
                 }
-            });
-        });
+            },
+        );
         ui.add_space(12.0);
 
         // Macro v2 behavior toggles
-        section_card(ui, p, Some("CÀI ĐẶT GÕ TẮT"), |ui| {
+        section_card_icon(ui, p, SectionIcon::Sliders, "CÀI ĐẶT GÕ TẮT", |ui| {
             let mut changed = false;
             setting_row(
                 ui,
@@ -89,6 +88,30 @@ impl UltiKeyApp {
                     }
                 },
             );
+            card_divider(ui, p);
+            setting_row(
+                ui,
+                p,
+                "Vẫn cho phép gõ tắt khi tắt tiếng Việt (chế độ E)",
+                "Cho phép bung ;vn, ;date, ;sig... ngay cả khi đang gõ tiếng Anh",
+                |ui| {
+                    if toggle_switch(ui, &mut self.cfg.macros_in_english, p).changed() {
+                        changed = true;
+                    }
+                },
+            );
+            card_divider(ui, p);
+            setting_row(
+                ui,
+                p,
+                "Dán gõ tắt dài / nhiều dòng qua Clipboard (nhanh)",
+                "Bung tức thì các đoạn gõ tắt dài (>=20 ký tự hoặc nhiều dòng) và tự khôi phục Clipboard cũ",
+                |ui| {
+                    if toggle_switch(ui, &mut self.cfg.macro_paste_clipboard, p).changed() {
+                        changed = true;
+                    }
+                },
+            );
             if changed {
                 self.save_config("Đã cập nhật cài đặt gõ tắt");
             }
@@ -96,9 +119,12 @@ impl UltiKeyApp {
         ui.add_space(12.0);
 
         // Collapsible quick-reference guide + 1-click sample presets
-        section_card(ui, p, Some("HƯỚNG DẪN DÙNG MACRO V2"), |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
+        section_card_icon(ui, p, SectionIcon::Book, "HƯỚNG DẪN DÙNG MACRO V2", |ui| {
+            split_row(
+                ui,
+                "macros_guide_header_row",
+                124.0,
+                |ui| {
                     ui.label(
                         RichText::new("Bảng biến động, quy tắc gõ & mẫu có sẵn")
                             .size(13.0)
@@ -112,18 +138,27 @@ impl UltiKeyApp {
                         .size(11.5)
                         .color(p.text_muted),
                     );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                },
+                |ui| {
                     let label = if self.macro_guide_open {
                         "Thu gọn"
                     } else {
                         "Xem hướng dẫn"
                     };
-                    if icon_action_button(ui, p, None, label, ButtonTone::Secondary).clicked() {
+                    if icon_action_button_width(
+                        ui,
+                        p,
+                        None,
+                        label,
+                        ButtonTone::Secondary,
+                        Some(120.0),
+                    )
+                    .clicked()
+                    {
                         self.macro_guide_open = !self.macro_guide_open;
                     }
-                });
-            });
+                },
+            );
 
             if self.macro_guide_open {
                 ui.add_space(10.0);
@@ -159,9 +194,11 @@ impl UltiKeyApp {
                 let sample_ctx = MacroContext {
                     clipboard: Some("https://example.com"),
                 };
+                let max_col_w = ((ui.available_width() - 28.0) * 0.42).max(130.0);
                 egui::Grid::new("macro_v2_vars_grid")
                     .num_columns(3)
-                    .spacing([14.0, 5.0])
+                    .max_col_width(max_col_w)
+                    .spacing([12.0, 5.0])
                     .striped(true)
                     .show(ui, |ui| {
                         ui.label(RichText::new("Biến").size(11.5).strong().color(p.text_muted));
@@ -224,16 +261,8 @@ impl UltiKeyApp {
                         (";todo — Đầu việc kèm ngày", ";todo", "- [ ] ({date})"),
                         (";tks — Câu cảm ơn nhanh", ";tks", "Cảm ơn bạn rất nhiều!"),
                     ] {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(btn_label).size(11.5).color(p.text_primary),
-                                )
-                                .fill(p.bg_input)
-                                .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(CornerRadius::same(4)),
-                            )
-                            .on_hover_text("Bấm để nạp mẫu này vào ô sửa bên dưới (hoặc bấm nút xanh ở trên để lưu trọn bộ)")
+                        if icon_action_button(ui, p, None, btn_label, ButtonTone::Secondary)
+                            .on_hover_text("Bấm để nạp mẫu này vào ô sửa bên dưới (hoặc bấm nút ở trên để lưu trọn bộ)")
                             .clicked()
                         {
                             self.new_macro_key = key.to_string();
@@ -248,54 +277,64 @@ impl UltiKeyApp {
         ui.add_space(12.0);
 
         // Add / edit multi-line macro card
-        section_card(ui, p, Some("THÊM HOẶC CẬP NHẬT"), |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.new_macro_key)
-                        .hint_text(";sig / /mail")
-                        .desired_width(130.0)
-                        .margin(Margin::symmetric(10, 7)),
-                );
-                vector_arrow_right(ui, p.text_muted);
-                ui.label(
-                    RichText::new("Nhập nội dung bên dưới (Enter để xuống dòng, Ctrl+Enter để lưu)")
-                        .size(11.5)
-                        .color(p.text_muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        section_card_icon(ui, p, SectionIcon::PlusBox, "THÊM HOẶC CẬP NHẬT", |ui| {
+            let mut save_clicked = false;
+            split_row(
+                ui,
+                "macros_add_header_row",
+                96.0,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.new_macro_key)
+                                .hint_text(";sig / /mail")
+                                .desired_width(130.0)
+                                .margin(Margin::symmetric(10, 7)),
+                        );
+                        vector_arrow_right(ui, p.text_muted);
+                        ui.label(
+                            RichText::new(
+                                "Nhập nội dung bên dưới (Enter xuống dòng, Ctrl+Enter lưu)",
+                            )
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    });
+                },
+                |ui| {
                     let ctrl_enter =
                         ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
                     if primary_button(ui, p, "Lưu").clicked() || ctrl_enter {
-                        let k = self.new_macro_key.trim().to_string();
-                        let v = self.new_macro_val.trim_end_matches(['\r', '\n']).to_string();
-                        if k.chars().any(char::is_whitespace) {
-                            self.status_msg =
-                                "Từ khóa gõ tắt không được chứa khoảng trắng (vd: ;vn, /mail)"
-                                    .to_string();
-                            self.status_ok = false;
-                        } else if !k.is_empty() && !v.trim().is_empty() {
-                            // Remove any case-insensitive duplicate key so `;VN` never shadows `;vn`
-                            let k_lower = k.to_lowercase();
-                            let dup_keys: Vec<String> = self
-                                .cfg
-                                .macros
-                                .keys()
-                                .filter(|existing| {
-                                    *existing != &k && existing.to_lowercase() == k_lower
-                                })
-                                .cloned()
-                                .collect();
-                            for dup in dup_keys {
-                                self.cfg.macros.remove(&dup);
-                            }
-                            self.cfg.macros.insert(k, v);
-                            self.new_macro_key.clear();
-                            self.new_macro_val.clear();
-                            self.save_config("Đã lưu macro");
-                        }
+                        save_clicked = true;
                     }
-                });
-            });
+                },
+            );
+            if save_clicked {
+                let k = self.new_macro_key.trim().to_string();
+                let v = self.new_macro_val.trim_end_matches(['\r', '\n']).to_string();
+                if k.chars().any(char::is_whitespace) {
+                    self.status_msg =
+                        "Từ khóa gõ tắt không được chứa khoảng trắng (vd: ;vn, /mail)".to_string();
+                    self.status_ok = false;
+                } else if !k.is_empty() && !v.trim().is_empty() {
+                    // Remove any case-insensitive duplicate key so `;VN` never shadows `;vn`
+                    let k_lower = k.to_lowercase();
+                    let dup_keys: Vec<String> = self
+                        .cfg
+                        .macros
+                        .keys()
+                        .filter(|existing| *existing != &k && existing.to_lowercase() == k_lower)
+                        .cloned()
+                        .collect();
+                    for dup in dup_keys {
+                        self.cfg.macros.remove(&dup);
+                    }
+                    self.cfg.macros.insert(k, v);
+                    self.new_macro_key.clear();
+                    self.new_macro_val.clear();
+                    self.save_config("Đã lưu macro");
+                }
+            }
 
             ui.add_space(6.0);
             ui.add(
@@ -323,21 +362,41 @@ impl UltiKeyApp {
                     ("{cursor}", "Đặt vị trí con trỏ sau khi bung macro (vd: []({cursor}))"),
                     (r"\n", "Chèn ký tự xuống dòng"),
                 ] {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(token)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(p.text_secondary),
-                            )
-                            .fill(p.bg_input)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(CornerRadius::same(4)),
-                        )
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
+                    let font = egui::FontId::monospace(11.0);
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(token.to_string(), font, p.text_secondary);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(galley.size().x + 14.0, 22.0), egui::Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let sh = egui::Shadow {
+                            offset: [0, 1],
+                            blur: 3,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(12),
+                        };
+                        ui.painter().add(sh.as_shape(rect, CornerRadius::same(4)));
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(4),
+                            if resp.hovered() { p.bg_hover } else { p.bg_input },
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0_f32, if resp.hovered() { p.accent } else { p.border }),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                rect.center().x - galley.size().x * 0.5,
+                                rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            egui::Color32::TRANSPARENT,
+                        );
+                    }
+                    if resp.on_hover_text(tip).clicked() {
                         if token == r"\n" {
                             self.new_macro_val.push('\n');
                         } else {
@@ -373,7 +432,7 @@ impl UltiKeyApp {
         ui.add_space(12.0);
 
         // Filter & list card
-        section_card(ui, p, Some("DANH SÁCH GÕ TẮT"), |ui| {
+        section_card_icon(ui, p, SectionIcon::List, "DANH SÁCH GÕ TẮT", |ui| {
             ui.add(
                 TextEdit::singleline(&mut self.macro_filter)
                     .hint_text("Tìm kiếm macro...")
@@ -411,9 +470,9 @@ impl UltiKeyApp {
                     }
                     let summary = v.replace("\r\n", "\n").replace('\n', " | ");
                     ui.horizontal(|ui| {
-                        keycap_badge(ui, p, k);
+                        keycap_badge_width(ui, p, k, 80.0);
                         vector_arrow_right(ui, p.text_muted);
-                        let max_text_w = (ui.available_width() - 156.0).max(80.0);
+                        let max_text_w = (ui.available_width() - 196.0).max(80.0);
                         ui.add_sized(
                             [max_text_w, 20.0],
                             egui::Label::new(

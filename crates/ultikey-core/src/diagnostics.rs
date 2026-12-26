@@ -54,123 +54,55 @@ fn query_reg_default(_key: &str) -> Option<String> {
     None
 }
 
-/// Run a comprehensive 6-point live health audit of the installed UltiKey Windows TSF stack.
+/// Run a live health audit of the standalone UltiKey installation, config, legacy TSF cleanup, and logs.
 pub fn run_tsf_doctor() -> Vec<HealthCheck> {
-    let mut checks = Vec::with_capacity(6);
+    let mut checks = Vec::with_capacity(4);
     let install_dir = Path::new(INSTALL_DIR);
 
-    // 1. x64 TSF DLL + pending hot-swap check
-    let dll_x64 = install_dir.join("ultikey_tsf.dll");
-    let stale_old_count = fs::read_dir(install_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            (n.starts_with("ultikey_tsf.old") || n.starts_with("ultikey_tsf_x86.old"))
-                && n.ends_with(".dll")
-        })
-        .count();
-
-    if let Ok(meta) = fs::metadata(&dll_x64) {
-        if meta.len() > 50_000 {
-            if stale_old_count > 0 {
-                checks.push(HealthCheck {
-                    name: "DLL 64-bit (x64)".into(),
-                    status: CheckStatus::Warn,
-                    detail: format!(
-                        "{} KB · Có {stale_old_count} bản cũ đang bị app giữ trong RAM (mở lại app để nạp bản mới)",
-                        meta.len() / 1024
-                    ),
-                });
-            } else {
-                checks.push(HealthCheck {
-                    name: "DLL 64-bit (x64)".into(),
-                    status: CheckStatus::Ok,
-                    detail: format!("Sẵn sàng ({} KB)", meta.len() / 1024),
-                });
-            }
-        } else {
+    // 1. Standalone UltiKey.exe binary
+    let gui_exe = install_dir.join("UltiKey.exe");
+    if let Ok(meta) = fs::metadata(&gui_exe) {
+        if meta.len() > 100_000 {
             checks.push(HealthCheck {
-                name: "DLL 64-bit (x64)".into(),
-                status: CheckStatus::Error,
-                detail: "File DLL quá nhỏ / bị hỏng".into(),
-            });
-        }
-    } else {
-        checks.push(HealthCheck {
-            name: "DLL 64-bit (x64)".into(),
-            status: CheckStatus::Error,
-            detail: format!("Không tìm thấy {}", dll_x64.display()),
-        });
-    }
-
-    // 2. x86 WoW64 TSF DLL
-    let dll_x86 = install_dir.join("ultikey_tsf_x86.dll");
-    if let Ok(meta) = fs::metadata(&dll_x86) {
-        if meta.len() > 50_000 {
-            checks.push(HealthCheck {
-                name: "DLL 32-bit (WoW64)".into(),
+                name: "Ứng dụng UltiKey.exe".into(),
                 status: CheckStatus::Ok,
-                detail: format!("Sẵn sàng ({} KB)", meta.len() / 1024),
+                detail: format!("Sẵn sàng ({} KB · Hook độc lập)", meta.len() / 1024),
             });
         } else {
             checks.push(HealthCheck {
-                name: "DLL 32-bit (WoW64)".into(),
+                name: "Ứng dụng UltiKey.exe".into(),
                 status: CheckStatus::Error,
-                detail: "File DLL x86 bị hỏng".into(),
+                detail: "File UltiKey.exe quá nhỏ / bị hỏng".into(),
             });
         }
     } else {
         checks.push(HealthCheck {
-            name: "DLL 32-bit (WoW64)".into(),
+            name: "Ứng dụng UltiKey.exe".into(),
             status: CheckStatus::Warn,
-            detail: "Chưa cài bản 32-bit — chạy UltiKeySetup.exe để nâng cấp Dual-Arch".into(),
+            detail: format!("Đang chạy bản portable (chưa cài tại {})", gui_exe.display()),
         });
     }
 
-    // 3. COM CLSID x64 registration
+    // 2. Verify legacy Windows TSF COM profile (`ENG/VIE` Win+Space) is cleanly removed
     let clsid_x64 = format!(r"HKLM\SOFTWARE\Classes\CLSID\{CLSID_STR}\InprocServer32");
-    match query_reg_default(&clsid_x64) {
-        Some(path) if Path::new(&path).is_file() => checks.push(HealthCheck {
-            name: "Đăng ký COM TSF (x64)".into(),
-            status: CheckStatus::Ok,
-            detail: path,
-        }),
-        Some(path) => checks.push(HealthCheck {
-            name: "Đăng ký COM TSF (x64)".into(),
-            status: CheckStatus::Error,
-            detail: format!("Trỏ tới file không tồn tại: {path}"),
-        }),
-        None => checks.push(HealthCheck {
-            name: "Đăng ký COM TSF (x64)".into(),
-            status: CheckStatus::Error,
-            detail: "Chưa đăng ký CLSID (chạy UltiKeySetup.exe)".into(),
-        }),
-    }
-
-    // 4. COM CLSID x86 WoW64 registration
     let clsid_x86 = format!(r"HKLM\SOFTWARE\Classes\WOW6432Node\CLSID\{CLSID_STR}\InprocServer32");
-    match query_reg_default(&clsid_x86) {
-        Some(path) if Path::new(&path).is_file() => checks.push(HealthCheck {
-            name: "Đăng ký COM TSF (x86 WoW64)".into(),
+    let has_legacy_tsf = query_reg_default(&clsid_x64).is_some()
+        || query_reg_default(&clsid_x86).is_some();
+    if has_legacy_tsf {
+        checks.push(HealthCheck {
+            name: "Dọn Windows TSF cũ".into(),
+            status: CheckStatus::Warn,
+            detail: "Còn bản TSF cũ trong Win+Space — chạy UltiKeySetup.exe để tự gỡ sạch".into(),
+        });
+    } else {
+        checks.push(HealthCheck {
+            name: "Chế độ độc lập (No TSF)".into(),
             status: CheckStatus::Ok,
-            detail: path,
-        }),
-        Some(path) => checks.push(HealthCheck {
-            name: "Đăng ký COM TSF (x86 WoW64)".into(),
-            status: CheckStatus::Warn,
-            detail: format!("Trỏ tới file không tồn tại: {path}"),
-        }),
-        None => checks.push(HealthCheck {
-            name: "Đăng ký COM TSF (x86 WoW64)".into(),
-            status: CheckStatus::Warn,
-            detail: "Chưa đăng ký nhánh 32-bit WoW64".into(),
-        }),
+            detail: "Không dùng Windows ENG/VIE — gõ trực tiếp ở mọi ứng dụng".into(),
+        });
     }
 
-    // 5. Shared AppConfig integrity
+    // 3. Shared AppConfig integrity
     let cfg_path = Path::new(DEFAULT_CONFIG_PATH);
     match AppConfig::load_strict(cfg_path) {
         Ok(cfg) => checks.push(HealthCheck {
@@ -192,7 +124,7 @@ pub fn run_tsf_doctor() -> Vec<HealthCheck> {
         }),
     }
 
-    // 6. Recent error/panic log scan
+    // 4. Recent error/panic log scan
     let tail = read_tail_lines(&default_log_path(), 100);
     let err_count = tail
         .iter()
@@ -213,4 +145,19 @@ pub fn run_tsf_doctor() -> Vec<HealthCheck> {
     }
 
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_returns_four_structured_checks() {
+        let checks = run_tsf_doctor();
+        assert_eq!(checks.len(), 4);
+        for c in &checks {
+            assert!(!c.name.is_empty());
+            assert!(!c.detail.is_empty());
+        }
+    }
 }

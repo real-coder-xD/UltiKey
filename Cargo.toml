@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "crates/ultikey-core",
-    "crates/ultikey-tsf",
     "crates/ultikey-ctl",
     "crates/ultikey-gui",
 ]
