@@ -68,10 +68,11 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GWL_STYLE, GetCursorPos, GetWindowLongPtrW,
-    GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, PostMessageW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-    WM_SETICON, WS_CAPTION, WS_SYSMENU,
+    AllowSetForegroundWindow, DispatchMessageW, FindWindowW, GWL_STYLE, GetCursorPos,
+    GetWindowLongPtrW, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_SETICON, WS_CAPTION,
+    WS_SYSMENU,
 };
 use windows_core::PCWSTR;
 
@@ -171,12 +172,10 @@ struct UltiKeyApp {
     // Status toast
     status_msg: String,
     status_ok: bool,
-    // Native tray bridge
+    // Native tray bridge (tray & hook engine live in main() across Settings open/close cycles)
     tray: TrayController,
-    tray_rx: mpsc::Receiver<TrayUiCommand>,
+    tray_rx: Arc<Mutex<mpsc::Receiver<TrayUiCommand>>>,
     force_quit: Arc<AtomicBool>,
-    started_minimized_applied: bool,
-    start_minimized: bool,
     gui_hwnd: Option<HWND>,
     titlebar_styled: bool,
     dwm_native_acrylic: bool,
@@ -185,48 +184,71 @@ struct UltiKeyApp {
     app_icon_brand_tex: Option<egui::TextureHandle>,
 }
 
+fn nav_tab_from_flyout(tab: tray_flyout::FlyoutNavTarget) -> NavTab {
+    match tab {
+        tray_flyout::FlyoutNavTarget::General => NavTab::General,
+        tray_flyout::FlyoutNavTarget::Macros => NavTab::Macros,
+        tray_flyout::FlyoutNavTarget::Tools => NavTab::Tools,
+        tray_flyout::FlyoutNavTarget::Logs => NavTab::Logs,
+    }
+}
+
+struct SettingsSession {
+    initial_tab: NavTab,
+    initial_status: Option<String>,
+    cfg_path: PathBuf,
+    shared_cfg: Arc<Mutex<AppConfig>>,
+    tray_cfg_dirty: Arc<AtomicBool>,
+    force_quit: Arc<AtomicBool>,
+    active_egui_ctx: Arc<Mutex<Option<egui::Context>>>,
+    tray: TrayController,
+    tray_rx: Arc<Mutex<mpsc::Receiver<TrayUiCommand>>>,
+}
+
 impl UltiKeyApp {
-    fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, session: SettingsSession) -> Self {
         cc.egui_ctx.set_theme(egui::ThemePreference::Light);
         load_windows_vietnamese_fonts(&cc.egui_ctx);
+        if let Ok(mut slot) = session.active_egui_ctx.lock() {
+            *slot = Some(cc.egui_ctx.clone());
+        }
 
-        let cfg_path = AppConfig::default_path();
-        let cfg = AppConfig::load_or_default(&cfg_path);
-        let cfg_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+        let cfg = session
+            .shared_cfg
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| AppConfig::load_or_default(&session.cfg_path));
+        let cfg_mtime = fs::metadata(&session.cfg_path)
+            .and_then(|m| m.modified())
+            .ok();
         let app_states_path = default_app_states_path();
         let app_states_mtime = fs::metadata(&app_states_path)
             .and_then(|m| m.modified())
             .ok();
         let learned_app_states = load_app_states(&app_states_path);
-        let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
-        let tray_cfg_dirty = Arc::new(AtomicBool::new(false));
-        let force_quit = Arc::new(AtomicBool::new(false));
         let autostart_on = autostart::is_autostart_enabled();
         let admin_autostart_on = autostart::is_admin_autostart_enabled();
         let is_elevated = autostart::is_current_process_elevated();
 
-        let (tray, tray_rx) = spawn_tray(
-            shared_cfg.clone(),
-            tray_cfg_dirty.clone(),
-            force_quit.clone(),
-            cfg_path.clone(),
-            cc.egui_ctx.clone(),
-        );
-
         let log_lines = read_tail_lines(&default_log_path(), 120);
         let update_repo_input = cfg.update_repo.clone();
+        let doctor_checks = if session.initial_tab == NavTab::Tools {
+            run_tsf_doctor()
+        } else {
+            Vec::new()
+        };
 
         Self {
-            cfg_path,
+            cfg_path: session.cfg_path,
             cfg_mtime,
             last_cfg_poll: Instant::now(),
-            shared_cfg,
-            tray_cfg_dirty,
+            shared_cfg: session.shared_cfg,
+            tray_cfg_dirty: session.tray_cfg_dirty,
             cfg,
             autostart_on,
             admin_autostart_on,
             is_elevated,
-            active_tab: NavTab::General,
+            active_tab: session.initial_tab,
             new_macro_key: String::new(),
             new_macro_val: String::new(),
             macro_filter: String::new(),
@@ -243,7 +265,7 @@ impl UltiKeyApp {
             backup_path_input: std::env::var("USERPROFILE")
                 .map(|h| format!(r"{h}\Desktop\ultikey-backup.json"))
                 .unwrap_or_else(|_| r"C:\ProgramData\UltiKey\ultikey-backup.json".to_string()),
-            doctor_checks: Vec::new(),
+            doctor_checks,
             dialog_rx: None,
             snip_rx: None,
             update_repo_input,
@@ -253,13 +275,13 @@ impl UltiKeyApp {
             log_lines,
             log_only_errors: false,
             last_log_refresh: Instant::now(),
-            status_msg: "Sẵn sàng · Bộ gõ độc lập đang hoạt động".to_string(),
+            status_msg: session
+                .initial_status
+                .unwrap_or_else(|| "Sẵn sàng · Bộ gõ độc lập đang hoạt động".to_string()),
             status_ok: true,
-            tray,
-            tray_rx,
-            force_quit,
-            started_minimized_applied: false,
-            start_minimized,
+            tray: session.tray,
+            tray_rx: session.tray_rx,
+            force_quit: session.force_quit,
             gui_hwnd: None,
             titlebar_styled: false,
             dwm_native_acrylic: false,
@@ -527,7 +549,13 @@ impl UltiKeyApp {
         if self.tray_cfg_dirty.swap(false, Ordering::SeqCst) {
             self.pull_shared_config();
         }
-        while let Ok(ev) = self.tray_rx.try_recv() {
+        let mut events = Vec::new();
+        if let Ok(rx) = self.tray_rx.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
             match ev {
                 TrayUiCommand::ShowWindow => {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -539,29 +567,19 @@ impl UltiKeyApp {
                     self.status_ok = true;
                 }
                 TrayUiCommand::OpenTab(tab) => {
-                    match tab {
-                        tray_flyout::FlyoutNavTarget::General => {
-                            self.active_tab = NavTab::General;
-                        }
-                        tray_flyout::FlyoutNavTarget::Macros => {
-                            self.active_tab = NavTab::Macros;
-                        }
-                        tray_flyout::FlyoutNavTarget::Tools => {
-                            self.active_tab = NavTab::Tools;
-                            self.doctor_checks = run_tsf_doctor();
-                        }
-                        tray_flyout::FlyoutNavTarget::Logs => {
-                            self.active_tab = NavTab::Logs;
-                            self.refresh_logs();
-                        }
+                    self.active_tab = nav_tab_from_flyout(tab);
+                    if self.active_tab == NavTab::Tools {
+                        self.doctor_checks = run_tsf_doctor();
+                    } else if self.active_tab == NavTab::Logs {
+                        self.refresh_logs();
                     }
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayUiCommand::ExitApp => {
                     self.force_quit.store(true, Ordering::SeqCst);
-                    self.tray.shutdown();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
+                    ctx.request_repaint();
                 }
             }
         }
@@ -730,7 +748,10 @@ impl UltiKeyApp {
                 )
                 .clicked()
                 {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    // Close the Settings viewport cleanly so eframe returns and idles at 0% CPU
+                    // while the tray & hook engine remain active in the background.
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    ctx.request_repaint();
                 }
                 if icon_action_button_width(
                     ui,
@@ -743,8 +764,8 @@ impl UltiKeyApp {
                 .clicked()
                 {
                     self.force_quit.store(true, Ordering::SeqCst);
-                    self.tray.shutdown();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
+                    ctx.request_repaint();
                 }
             });
         });
@@ -780,17 +801,7 @@ impl eframe::App for UltiKeyApp {
             }
         }
 
-        if self.start_minimized && !self.started_minimized_applied {
-            self.started_minimized_applied = true;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        }
-
-        // Intercept window [X] button -> minimize to System Tray unless Quit was explicitly clicked
-        if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit.load(Ordering::SeqCst)
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        }
+        // Closing [X] simply exits the on-demand Settings window; main() keeps UltiKey alive in tray.
 
         self.poll_external_config();
         self.drain_tray_events(ctx);
@@ -944,7 +955,8 @@ impl eframe::App for UltiKeyApp {
                     GUI_WINDOW_TITLE,
                     self.app_icon_title_tex.as_ref(),
                 ) {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    ctx.request_repaint();
                 }
             });
 
@@ -1325,43 +1337,128 @@ fn main() {
         "Launching modern UltiKey GUI",
     );
 
-    set_gui_needs_initial_center(start_minimized);
+    set_gui_needs_initial_center(false);
 
-    let mut viewport = ViewportBuilder::default()
-        .with_title(GUI_WINDOW_TITLE)
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_inner_size([MAIN_WINDOW_W, MAIN_WINDOW_H])
-        .with_min_inner_size([800.0, 470.0])
-        .with_resizable(true);
+    let cfg_path = AppConfig::default_path();
+    let initial_cfg = AppConfig::load_or_default(&cfg_path);
+    let shared_cfg = Arc::new(Mutex::new(initial_cfg));
+    let tray_cfg_dirty = Arc::new(AtomicBool::new(false));
+    let force_quit = Arc::new(AtomicBool::new(false));
+    let active_egui_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
 
-    if let Some(pos) = centered_work_area_position(MAIN_WINDOW_W, MAIN_WINDOW_H) {
-        viewport = viewport.with_position(pos);
-    }
+    let (tray, tray_rx) = spawn_tray(
+        shared_cfg.clone(),
+        tray_cfg_dirty.clone(),
+        force_quit.clone(),
+        cfg_path.clone(),
+        active_egui_ctx.clone(),
+    );
+    let tray_rx = Arc::new(Mutex::new(tray_rx));
 
-    if let Some(icon) = icons::create_window_icon() {
-        viewport = viewport.with_icon(std::sync::Arc::new(icon));
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: true,
-        persist_window: false,
-        ..Default::default()
+    let mut pending_tab: Option<NavTab> = if start_minimized {
+        None
+    } else {
+        Some(NavTab::General)
     };
+    let mut pending_status: Option<String> = None;
 
-    if let Err(e) = eframe::run_native(
-        "UltiKey",
-        options,
-        Box::new(move |cc| Ok(Box::new(UltiKeyApp::new(cc, start_minimized)))),
-    ) {
-        log_line(
-            LogLevel::Error,
-            "ultikey-gui",
-            None,
-            &format!("eframe::run_native failed: {e}"),
-        );
+    loop {
+        if force_quit.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if let Some(initial_tab) = pending_tab.take() {
+            let mut viewport = ViewportBuilder::default()
+                .with_title(GUI_WINDOW_TITLE)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_inner_size([MAIN_WINDOW_W, MAIN_WINDOW_H])
+                .with_min_inner_size([800.0, 470.0])
+                .with_resizable(true);
+
+            if let Some(pos) = centered_work_area_position(MAIN_WINDOW_W, MAIN_WINDOW_H) {
+                viewport = viewport.with_position(pos);
+            }
+
+            if let Some(icon) = icons::create_window_icon() {
+                viewport = viewport.with_icon(std::sync::Arc::new(icon));
+            }
+
+            let options = eframe::NativeOptions {
+                viewport,
+                centered: true,
+                persist_window: false,
+                run_and_return: true,
+                ..Default::default()
+            };
+
+            let session = SettingsSession {
+                initial_tab,
+                initial_status: pending_status.take(),
+                cfg_path: cfg_path.clone(),
+                shared_cfg: shared_cfg.clone(),
+                tray_cfg_dirty: tray_cfg_dirty.clone(),
+                force_quit: force_quit.clone(),
+                active_egui_ctx: active_egui_ctx.clone(),
+                tray: tray.clone(),
+                tray_rx: tray_rx.clone(),
+            };
+
+            if let Err(e) = eframe::run_native(
+                "UltiKey",
+                options,
+                Box::new(move |cc| Ok(Box::new(UltiKeyApp::new(cc, session)))),
+            ) {
+                log_line(
+                    LogLevel::Error,
+                    "ultikey-gui",
+                    None,
+                    &format!("eframe::run_native failed: {e}"),
+                );
+            }
+
+            if let Ok(mut slot) = active_egui_ctx.lock() {
+                *slot = None;
+            }
+            // winit's `Window::drop` posts `Winit::DestroyMsg` to this thread's Win32 message queue;
+            // drain it immediately so the closed Settings HWND is destroyed before we sleep on tray_rx.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if force_quit.load(Ordering::SeqCst) {
+                break;
+            }
+            // Drain any events queued while Settings was closing
+            if let Ok(rx) = tray_rx.lock() {
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        TrayUiCommand::ShowWindow => pending_tab = Some(NavTab::General),
+                        TrayUiCommand::OpenTab(tab) => {
+                            pending_tab = Some(nav_tab_from_flyout(tab));
+                        }
+                        TrayUiCommand::StatusNote(note) => pending_status = Some(note),
+                        TrayUiCommand::ExitApp => force_quit.store(true, Ordering::SeqCst),
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Settings window is closed: sleep 100% idle on OS condvar (0.00% CPU, zero OpenGL/winit spin)
+        let next = tray_rx.lock().ok().and_then(|rx| rx.recv().ok());
+        match next {
+            Some(TrayUiCommand::ShowWindow) => pending_tab = Some(NavTab::General),
+            Some(TrayUiCommand::OpenTab(tab)) => pending_tab = Some(nav_tab_from_flyout(tab)),
+            Some(TrayUiCommand::StatusNote(note)) => pending_status = Some(note),
+            Some(TrayUiCommand::ExitApp) | None => break,
+        }
     }
+
+    tray.shutdown();
 
     if let Some(h) = mutex_handle {
         unsafe {

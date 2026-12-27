@@ -33,10 +33,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowRect, HICON, IsIconic,
-    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOW,
-    SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    IsWindowVisible, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows_core::PCWSTR;
 
@@ -174,12 +175,26 @@ struct ThreadLocalTray {
     force_quit: Arc<AtomicBool>,
     cfg_path: PathBuf,
     tx: mpsc::Sender<TrayUiCommand>,
-    egui_ctx: eframe::egui::Context,
+    egui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
     hook: HookController,
 }
 
 static TRAY_CTX: Mutex<Option<ThreadLocalTray>> = Mutex::new(None);
 unsafe impl Send for ThreadLocalTray {}
+
+fn request_gui_repaint_if_visible(st: &ThreadLocalTray) {
+    let Some(gui_hwnd) = find_gui_hwnd() else {
+        return;
+    };
+    if !unsafe { IsWindowVisible(gui_hwnd).as_bool() } {
+        return;
+    }
+    if let Ok(guard) = st.egui_ctx.lock()
+        && let Some(ctx) = guard.as_ref()
+    {
+        ctx.request_repaint();
+    }
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -194,7 +209,7 @@ pub fn spawn_tray(
     cfg_dirty: Arc<AtomicBool>,
     force_quit: Arc<AtomicBool>,
     cfg_path: PathBuf,
-    egui_ctx: eframe::egui::Context,
+    egui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
 ) -> (TrayController, mpsc::Receiver<TrayUiCommand>) {
     let (tx, rx) = mpsc::channel();
     let hwnd_raw = Arc::new(Mutex::new(0isize));
@@ -375,7 +390,7 @@ fn poll_external_config_in_tray(st: &ThreadLocalTray) {
     st.cfg_dirty.store(true, Ordering::SeqCst);
     sync_global_hotkeys(st);
     apply_tray_icon(st, false);
-    st.egui_ctx.request_repaint();
+    request_gui_repaint_if_visible(st);
 }
 
 fn transform_hotkey_clipboard(id: i32, src: &str) -> Option<(String, String, bool)> {
@@ -638,8 +653,7 @@ fn center_hwnd_on_active_monitor(hwnd: HWND) {
     }
 }
 
-fn show_gui_window(st: &ThreadLocalTray) {
-    let _ = st.tx.send(TrayUiCommand::ShowWindow);
+fn focus_existing_gui_window(st: &ThreadLocalTray) {
     if let Some(gui_hwnd) = find_gui_hwnd() {
         unsafe {
             if GUI_NEEDS_INITIAL_CENTER.swap(false, Ordering::SeqCst) {
@@ -653,12 +667,19 @@ fn show_gui_window(st: &ThreadLocalTray) {
             let _ = BringWindowToTop(gui_hwnd);
             let _ = SetForegroundWindow(gui_hwnd);
         }
+        if let Ok(guard) = st.egui_ctx.lock()
+            && let Some(ctx) = guard.as_ref()
+        {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
     }
-    st.egui_ctx
-        .send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-    st.egui_ctx
-        .send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-    st.egui_ctx.request_repaint();
+}
+
+fn show_gui_window(st: &ThreadLocalTray) {
+    let _ = st.tx.send(TrayUiCommand::ShowWindow);
+    focus_existing_gui_window(st);
 }
 
 fn quit_gui_window(st: &ThreadLocalTray) {
@@ -670,9 +691,12 @@ fn quit_gui_window(st: &ThreadLocalTray) {
             let _ = PostMessageW(Some(gui_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
-    st.egui_ctx
-        .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
-    st.egui_ctx.request_repaint();
+    if let Ok(guard) = st.egui_ctx.lock()
+        && let Some(ctx) = guard.as_ref()
+    {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+        ctx.request_repaint();
+    }
     unsafe {
         let _ = DestroyWindow(st.hwnd);
     }
@@ -706,15 +730,15 @@ fn show_modern_flyout() {
                 st.cfg_dirty.store(true, Ordering::SeqCst);
                 st.hook.notify_config_changed();
                 apply_tray_icon(&st, false);
-                st.egui_ctx.request_repaint();
+                request_gui_repaint_if_visible(&st);
             }
             FlyoutEvent::StatusNote(note) => {
                 let _ = st.tx.send(TrayUiCommand::StatusNote(note.to_string()));
-                st.egui_ctx.request_repaint();
+                request_gui_repaint_if_visible(&st);
             }
             FlyoutEvent::OpenTab(tab) => {
                 let _ = st.tx.send(TrayUiCommand::OpenTab(tab));
-                show_gui_window(&st);
+                focus_existing_gui_window(&st);
             }
             FlyoutEvent::ExitApp => {
                 quit_gui_window(&st);
@@ -780,7 +804,7 @@ unsafe extern "system" fn tray_wndproc(
                 {
                     osd::show_ve_osd(is_vi);
                 }
-                st.egui_ctx.request_repaint();
+                request_gui_repaint_if_visible(&st);
             }
             LRESULT(0)
         }
